@@ -37,6 +37,8 @@ prefix delegation and can be used to relay RA, DHCPv6 and NDP between routed
 
 4. Proxy for Neighbor Discovery messages (solicitations and advertisements)
    * support for auto-learning routes to the local routing table
+   * [NDP relay](#ndp-relay) with probe rate limits, optional client verification,
+     automatic gateway discovery and create-only repairs
    * support for marking interfaces "external" not proxying NDP for them
      and only serving NDP for DAD and for traffic to the router itself
      [Warning: you should provide additional firewall rules for security]
@@ -130,7 +132,6 @@ and may also receive information from ubus
 | ipv6_only_preferred   |integer| 0 | Indicate that IPv6-only mode is preferred (RFC8925) [V6ONLY_WAIT time in seconds] |
 | hostsdir		|string	|`<hostsdir of the odhcpd section>`| Directory for this interface's hostfile (`odhcpd.hosts.<interface>`), e.g. to give it to a separate DNS server instance |
 
-[//]: # "dhcpv6_raw - string - not documented, may change when generic DHCPv4/DHCPv6 options are added"
 
 
 ### Sections of type host (static leases)
@@ -179,6 +180,10 @@ odhcpd currently exposes the following methods under the `dhcp` object path:
 | `ipv4leases`  | `none`	| Lists all currently active DHCPv4 leases per interface |
 | `ipv6leases`	| `none`	| Lists all currently active DHCPv6 leases per interface |
 | `ipv6ra`	| `none`	| Lists announced IPv6 prefixes per interface |
+| `ndp_status` | `none` | Reports relay settings, gateway discovery and client status per interface |
+| `ndp_neighbors` | `none` | Lists observed addresses, reachability checks and relay integrity |
+| `ndp_stats` | `none` | Reports probe, discovery, audit and repair counters |
+| `ndp_relay_events` | `none` | Lists the last 64 relay integrity and repair events per downstream interface |
 | `add_lease`	| options as in the cfg `host` section | Creates a new static lease, the arguments need to be formatted as a valid JSON string |
 | `remove_active_lease4` | `interface,address[,mac][,reconf]` | Removes an active DHCPv4 lease |
 | `remove_active_lease6` | `interface,duid,type[,iaid][,reconf]` | Removes an active DHCPv6 lease or a client's registered addresses |
@@ -253,35 +258,13 @@ parameters. It is sent as a regular ubus event (observable with
 procd_add_raw_trigger "dhcp.hosts.update" 1000 /etc/init.d/foo reload
 ```
 
-### NDP relay buffer diagnostics
+## NDP relay
 
-For a downstream relay, the default `ndp_sndbuf_kib` request is 1024 KiB.
-On Linux this normally gives a 2 MiB send buffer on the ICMPv6 probe
-socket. Set the option to 0 to retain the kernel default. A change of
-the effective request reopens the interface's NDP sockets on reload.
-The master interface retains the OS default. This option leaves the
-probe rate, address discovery and system-wide sysctls unchanged.
+The relay learns downstream IPv6 routes and answers proxy Neighbor
+Solicitations (NS). Optional client observation, path verification and
+repair are configured per downstream interface.
 
-The route event listener requests 4 MiB of receive space (normally 8 MiB
-reported by Linux). Kernel limits may reduce either buffer. Check info
-logs for actual sizes and ten-minute probe totals. The send error count
-includes all failed probe sends. Overrun warnings count notifications,
-not the number of lost messages. After receive loss the daemon requests
-an IPv6 address refresh and a delayed neighbor refresh. This is a
-best-effort replay of existing entries, not validation of silent hosts.
-
-To run the socket option smoke test without root privileges:
-
-```sh
-cc -std=c11 -Wall -Wextra -Werror tests/relay-buffer.c -o ./build-relay-test
-./build-relay-test
-```
-
-### NDP platform support
-
-The deployment baseline is OpenWrt SNAPSHOT r0-4900c8d on mediatek/filogic
-(aarch64), Linux 6.18.67. The branch has no established minimum kernel
-or OpenWrt release. Other platforms need the following capabilities.
+### Platform requirements
 
 | Capability | Support and diagnostics |
 | --- | --- |
@@ -290,19 +273,64 @@ or OpenWrt release. Other platforms need the following capabilities.
 | Strict Netlink filtering | `NETLINK_GET_STRICT_CHK` is optional. Discovery and audit validate rows in userspace. `discovery_unfiltered_dumps` and `relay_unfiltered_dumps` count scans started without strict filtering. |
 | Ubus diagnostics | Build with `UBUS` enabled for status, statistics and event history. |
 
-### WAN solicitation discovery (phase 3A)
+### Downstream configuration
 
-The relay master receives local outgoing NS via ETH_P_ALL, following
-[OpenWrt PR 478](https://github.com/openwrt/odhcpd/pull/478). The socket
-starts with protocol zero. It binds only after the IPv6 NS filter is
-installed. Downstream sockets remain IPv6-only. A local request must match
-the interface MAC, checksum, destination and shared prefix. Router-owned
-targets and local DAD are excluded. This triggers ordinary downstream
-discovery with its existing temporary probe route and relay learning.
+Add `option ndp_prime '1'` to the downstream `config dhcp 'lan'` section.
+Keep the existing relay settings. Observation stays passive until both
+gateway options are configured on the downstream interface. Use the
+actual upstream gateway and the link-local next hop from the default route.
 
-Each master has separate incoming and local TX budgets. Every relay
-interface also has an independent DAD budget. Validate unicast and
-multicast NS checksums, destinations and option lengths before admission.
+```uci
+option ndp_prime '1'
+option ndp_prime_gateway '2001:db8:1::1'
+option ndp_prime_nexthop 'fe80::1'
+```
+
+Verification probes can refresh neighbor state. Removing both gateway
+options and restarting odhcpd restores passive observation.
+Update fixed addresses when the upstream /64 or default router changes.
+Use `auto` for either address or both to discover them at runtime.
+Discovery never writes addresses back to UCI.
+
+```uci
+option ndp_prime '1'
+option ndp_prime_gateway 'auto'
+option ndp_prime_nexthop 'auto'
+```
+
+Set `option ndp_prime_repair '1'` to enable create-only repairs with
+verification and route learning. To stop observation, verification and
+repairs, remove `ndp_prime` and reload odhcpd.
+
+On builds with ubus, the following methods return per-interface data:
+
+```sh
+ubus call dhcp ndp_status
+ubus call dhcp ndp_neighbors
+ubus call dhcp ndp_stats
+ubus call dhcp ndp_relay_events
+```
+
+### Solicitation handling and probe limits
+
+When multiple relay interfaces share a device, one interface handles NS
+packets, with priority given to the master. The master processes incoming
+and locally generated solicitations. Local requests must match the interface
+MAC and shared prefix. Local Duplicate Address Detection (DAD)
+and requests for the router's own addresses do not trigger downstream
+discovery.
+
+The BPF filter rejects direct NS with hop limit other than 255 or
+nonzero ICMPv6 code before queueing. These packets are excluded from
+`rx`, `tx` and `invalid` counters. The socket filter reduces queue load.
+In userspace, odhcpd validates the IPv6 and ICMPv6 headers, destination,
+checksum and option lengths before admitting a solicitation.
+Malformed packets count toward `invalid` on WAN or
+`lan_ns_invalid` downstream. DAD requires a solicited-node destination
+and forbids the source link-layer address option.
+
+Each master has separate incoming and local TX budgets. Each relay
+interface has an independent DAD budget.
 Each downstream shares one non-DAD budget across both destination types.
 Limits apply before fan-out, without suppressing
 direct proxy responses or passive observation of valid LAN DAD.
@@ -327,141 +355,62 @@ requests, duplicate and rate_limited count suppressed requests, probes
 counts actual LAN attempts for that class, and send_errors
 counts failed sends. Counts reset when the master socket is recreated.
 
-### Global-source unicast NS (phase 3B)
+### Unicast proxy replies
 
-[OpenWrt PR 477](https://github.com/openwrt/odhcpd/pull/477) extends direct
-proxy answers to non-link-local unicast sources. The relay checks the
-unicast destination against the target, ICMPv6 checksum, payload and ND
-option lengths before admitting discovery. Direct replies still require an
-existing kernel proxy on the receiving interface. Locally transmitted NS
-and DAD never receive manual replies. Phase 3A deduplication and rate limits
-apply only to discovery and cannot suppress a valid proxy answer.
-
-The BPF filter rejects direct NS with hop limit other than 255 or
-nonzero ICMPv6 code before queueing. These packets are excluded from
-`rx`, `tx` and `invalid` counters. The socket filter reduces queue load.
-All NS packets reaching userspace pass through `ndp_ns_parse()` before
-admission. Malformed packets count toward `invalid` on WAN or
-`lan_ns_invalid` downstream. DAD requires a solicited-node destination
-and forbids the source link-layer address option.
+The relay can answer unicast NS from link-local and global IPv6 sources.
+The destination must match the target, and the receiving interface must
+have a kernel proxy entry for that target. Locally transmitted NS and DAD
+never receive manual replies. Discovery rate limits and duplicate
+suppression do not prevent valid proxy replies.
 
 Under the WAN interface, `ndp_stats.unicast_global` counts candidates after
 parsing and interface policy. Outcomes are `global_rejected`, `global_no_proxy`,
 `global_lookup_errors`, `global_na_sent` and `global_na_errors`. A successful
 send describes local socket acceptance. It cannot confirm remote delivery.
 
-### Native repair decisions (phase 3D-1)
+### Client observation and cache lifetime
 
-By default, odhcpd previews eligible operations. Set
-`option ndp_prime_repair '1'` on the downstream interface to enable
-create-only repairs. Normal NDP relay learning, temporary probe routes
-and direct NA responses remain independent of this switch. Changing the switch
-recreates the observer and resets its counters.
+The cache admits global addresses in a relay master's /64, excluding local
+addresses. It learns from validated direct DAD solicitations, IPv6 source
+headers and usable non-proxy kernel neighbors. Ordinary source capture
+excludes direct neighbor advertisements and direct Echo replies carrying
+the relay's eight-byte per-process probe cookie. The filter is independent
+of source address selection and leaves unrelated Echo replies visible.
+The source listener copies only the IPv6 header.
+The verification listener reads direct NAs and Echo Replies. No packet log is kept.
+Each interface holds up to 128 addresses. Distinct addresses may share a MAC.
+Cache retention and client activity have independent clocks. A positive
+observation (including a usable neighbor dump) refreshes the 480-second
+cache lifetime. Expiry and prefix pruning run every 10 seconds. Only a
+validated DAD or eligible source packet starts or renews the 180-second
+client window. At 180 seconds the address is inactive even if the kernel
+still knows it. The observer starts with no client activity on restart.
 
-Opt-in requires a working verifier, route learning, a current master
-and an active conflict-free client. Only a persistent gap with a fresh
-post-gap LAN reply qualifies. A conflicting /128, unusable existing
-neighbor or MAC mismatch blocks creation. No deletes or replacements.
-Each scan can request at most one exclusive creation per downstream
-per monotonic second. Recheck before progressing from a missing LAN
-neighbor (STALE) to a metric-1024 /128 to a WAN proxy. Try each part
-at most once per continuous gap. A failed step does not trigger a
-blind retry or rollback of unrelated state.
+* `ndp_status` reports current gauges. `client_active` excludes conflicts.
+  `neighbor_only` counts usable mappings with no recent client activity.
+  `neighbor_lost` counts formerly learned mappings now absent, excluding
+  conflicts. An active client may have lost its mapping, so the gauges
+  are not additive. `ndp_stats` retains cumulative transition counters.
+* `ndp_neighbors` keeps `idle_s` for cache age since the last positive
+  observation. It reports `client_active`, `client_idle_s`, `dad_idle_s` and
+  `neighbor_idle_s` (including loss). Time fields without evidence are
+  omitted. A passive client observation does not establish gateway reachability.
+* `observed` means passive evidence only, including entries whose kernel
+  mapping disappeared. `neighbor` means a usable kernel mapping was seen.
+  Neither state implies a successful active gateway check.
+* `conflict` means a different MAC claimed the address. The original mapping
+  stays visible during a dispute. Each MAC change restarts a 30-second
+  quiet period. After that period, a new source packet or valid DAD from
+  the stable MAC starts a fresh binding without inheriting prior verification.
+  Repeated neighbor dumps alone cannot resolve a dispute. Alternating MACs
+  remain ineligible for repairs. These observations do not authenticate a
+  client. A repair still requires a fresh solicited LAN reply.
+* Counters cover the current observer lifetime. `neighbor_learned` and
+  `neighbor_lost` count transitions. `capacity_drops` counts rejected
+  observations, and `source_drops` counts packet socket drops sampled every
+  ten seconds. Only trusted operators should have access to address/MAC data.
 
-* `ndp_status` reports effective `repair_enabled` and `repair_pending`.
-* In `ndp_relay_events`, `decision` and `planned_action` describe the plan.
-  `action` lists only attempted operations. A final guard veto retains
-  `decision=create` with `result=skipped`, an empty action and a reason.
-  `repair_blocked` sums `repair_plan_blocked` and `repair_guard_blocked`.
-  Neither counts as a write attempt. A deferred decision retains the
-  planned part without consuming the per-gap attempt. Pending writes
-  carry their own address, MAC, part and event ID. Confirmation updates
-  the counters even if the 64-entry display history has wrapped.
-  A short gap can close before any operation qualifies. Preview decisions
-  identify the next missing component without sending a Netlink write.
-* `ndp_stats` separates waits, blocked decisions and previews from attempts
-  by component, acknowledgments and errors. The next complete dump checks
-  the acknowledged part (verified or missing). A failed or unavailable
-  check is unknown. Restored after write records full observed recovery
-  after an acknowledgment. Other services may have contributed.
-
-### Relay integrity monitoring (phase 3C)
-
-Verification mode automatically audits active, non-conflicting clients in
-the configured gateway /64. No new UCI settings are needed. The auditor
-uses a separate nonblocking route Netlink socket for three GET dumps.
-The socket requests a 4 MiB receive buffer and strict dump filtering for
-the main IPv6 routing table and the two neighbor interfaces. Check
-`relay_rcvbuf` (kernel-reported SO_RCVBUF bytes) and `relay_strict_dump` in `ndp_stats`.
-Userspace validates rows even on kernels that ignore filters. The first
-failure of each audit outage is logged. After a failure, `ndp_stats` retains
-`relay_last_failure`, `relay_last_failure_step` and `relay_last_errno`
-(zero for failures without a system error), including after recovery. Creating a
-verifier queries the next hop directly, with retries every ten seconds
-while unresolved. A shared device processes NS through one relay interface,
-preferring the master. Native repairs remain opt-in.
-
-* Check the downstream IPv6 neighbor against the observed MAC and a usable
-  state (REACHABLE, STALE, DELAY, PROBE or PERMANENT). Require a main-table
-  unicast /128 on that LAN, excluding temporary metric 128 probes, and an
-  exact NTF_PROXY entry on the relay master.
-* Coalesce relevant notifications for 350 ms. LAN replies and Netlink
-  overruns also request a scan. A ten-second fallback covers missed changes.
-  Discard interrupted or incomplete scans. Failed or stale snapshots (20 s),
-  or missing master context, report unknown. Snapshots span three successive
-  kernel queries and can briefly reflect a transition.
-* A gap causes a follow-up scan and can advance the regular rate-limited
-  LAN verification. A repair candidate requires another incomplete sample
-  in a later monotonic second and a matching solicited LAN NA received
-  after the gap opened, less than 30 seconds old. Record at most one
-  repair_needed event per continuous gap. Silence, conflict and expiry
-  never establish recovery. A restored event only records observed
-  completeness, without attributing the change to any service.
-* `ubus call dhcp ndp_status` lists relay_complete, relay_incomplete and
-  relay_unknown. repair_needed is a subset of incomplete, not an action.
-  `ndp_neighbors` shows individual checks and missing components.
-  `ndp_stats` counts scans, errors, address checks and transitions into
-  each missing state.
-* `ubus call dhcp ndp_relay_events` returns the last 64 transitions per LAN
-  in memory, oldest first. IDs and ages are relative to the observer
-  lifetime. Restarting or recreating the observer clears this history.
-  A changed event records a different set of missing components.
-* When the 180-second client activity window ends during a LAN wait,
-  `expired_waiting_lan` records the last observed missing components
-  with reason `client_inactive`. The per-LAN counter of the same name in
-  `ndp_stats` increments once per expired wait. This event issues no write
-  and counts as neither a repair failure nor a recovery. The last decision
-  must be `wait_lan` with no post-gap reply or previous repair candidate.
-  Conflicts, prefix suspension and blocked decisions are excluded.
-  `repair_wait_lan` counts only gaps that opened in the wait state.
-  A new observation
-  after inactivity starts a separate activity window.
-
-### NDP observation and optional verification
-
-Add `option ndp_prime '1'` to the downstream `config dhcp 'lan'` section.
-Keep the existing relay settings. Observation stays passive until both
-gateway options are configured on the downstream interface. Use the
-actual upstream gateway and the link-local next hop from the default route.
-
-```uci
-option ndp_prime '1'
-option ndp_prime_gateway '2001:db8:1::1'
-option ndp_prime_nexthop 'fe80::1'
-```
-
-Verification probes can refresh neighbor state. Explicit repairs require
-`ndp_prime_repair` to be enabled separately. Removing
-both gateway options and restarting odhcpd restores passive observation.
-Update fixed addresses when the upstream /64 or default router changes.
-Use `auto` for either address or both to discover them at runtime.
-Discovery never writes addresses back to UCI.
-
-```uci
-option ndp_prime '1'
-option ndp_prime_gateway 'auto'
-option ndp_prime_nexthop 'auto'
-```
+### Gateway discovery and path validation
 
 Discovery requires a single preferred global /64 on the relay master.
 A fixed gateway narrows the prefix selection. The main table must have
@@ -529,6 +478,8 @@ pass. `ndp_neighbors.prefix_suspended` indicates the pause. A returning prefix
 requires fresh verification. `last_verified_age_s` is historical evidence only.
 The grace period does not extend client activity or cover observer destruction.
 
+### Client reachability checks
+
 * For active, non-conflicting clients in the gateway /64, send a unicast
   NS from the LAN link-local address to the observed MAC and IPv6 address.
   Require a solicited NA on that interface from the same MAC, with matching
@@ -550,59 +501,109 @@ The grace period does not extend client activity or cover observer destruction.
   timeouts, skipped checks, send errors and packet drops over the observer
   lifetime. Compare successive snapshots for interval totals.
 
-On builds with ubus, the following methods return per-interface data:
+### Relay integrity monitoring
 
-```sh
-ubus call dhcp ndp_status
-ubus call dhcp ndp_neighbors
-ubus call dhcp ndp_stats
-ubus call dhcp ndp_relay_events
-```
+Verification mode automatically audits active, non-conflicting clients in
+the gateway /64. The auditor uses a separate nonblocking route Netlink
+socket for three GET dumps.
+The socket requests a 4 MiB receive buffer and strict dump filtering for
+the main IPv6 routing table and the two neighbor interfaces. Check
+`relay_rcvbuf` (kernel-reported SO_RCVBUF bytes) and `relay_strict_dump` in `ndp_stats`.
+Userspace validates rows even on kernels that ignore filters. The first
+failure of each audit outage is logged. After a failure, `ndp_stats` retains
+`relay_last_failure`, `relay_last_failure_step` and `relay_last_errno`
+(zero for failures without a system error), including after recovery. Creating a
+verifier queries the next hop directly, with retries every ten seconds
+while unresolved.
 
-The cache admits global addresses in a relay master's /64, excluding local
-addresses. It learns from validated direct DAD solicitations, IPv6 source
-headers and usable non-proxy kernel neighbors. Ordinary source capture
-excludes direct neighbor advertisements and direct Echo replies carrying
-the relay's eight-byte per-process probe cookie. The filter is independent
-of source address selection and leaves unrelated Echo replies visible. The source listener copies only the IPv6 header.
-The verification listener reads direct NAs and Echo Replies. No packet log is kept.
-Each interface holds up to 128 addresses. Distinct addresses may share a MAC.
-Cache retention and client activity have independent clocks. A positive
-observation (including a usable neighbor dump) refreshes the 480-second
-cache lifetime. Expiry and prefix pruning run every 10 seconds. Only a
-validated DAD or eligible source packet starts or renews the 180-second
-client window. At 180 seconds the address is inactive even if the kernel
-still knows it. The observer starts with no client activity on restart.
+* Check the downstream IPv6 neighbor against the observed MAC and a usable
+  state (REACHABLE, STALE, DELAY, PROBE or PERMANENT). Require a main-table
+  unicast /128 on that LAN, excluding temporary metric 128 probes, and an
+  exact NTF_PROXY entry on the relay master.
+* Coalesce relevant notifications for 350 ms. LAN replies and Netlink
+  overruns also request a scan. A ten-second fallback covers missed changes.
+  Discard interrupted or incomplete scans. Failed or stale snapshots (20 s),
+  or missing master context, report unknown. Snapshots span three successive
+  kernel queries and can briefly reflect a transition.
+* A gap causes a follow-up scan and can advance the regular rate-limited
+  LAN verification. A repair candidate requires another incomplete sample
+  in a later monotonic second and a matching solicited LAN NA received
+  after the gap opened, less than 30 seconds old. Record at most one
+  repair_needed event per continuous gap. Silence, conflict and expiry
+  never establish recovery. A restored event only records observed
+  completeness, without attributing the change to any service.
+* `ubus call dhcp ndp_status` lists relay_complete, relay_incomplete and
+  relay_unknown. repair_needed is a subset of incomplete, not an action.
+  `ndp_neighbors` shows individual checks and missing components.
+  `ndp_stats` counts scans, errors, address checks and transitions into
+  each missing state.
+* `ubus call dhcp ndp_relay_events` returns the last 64 transitions per LAN
+  in memory, oldest first. IDs and ages are relative to the observer
+  lifetime. Restarting or recreating the observer clears this history.
+  A changed event records a different set of missing components.
+* When the 180-second client activity window ends during a LAN wait,
+  `expired_waiting_lan` records the last observed missing components
+  with reason `client_inactive`. The per-LAN counter of the same name in
+  `ndp_stats` increments once per expired wait. This event issues no write
+  and counts as neither a repair failure nor a recovery. The last decision
+  must be `wait_lan` with no post-gap reply or previous repair candidate.
+  Conflicts, prefix suspension and blocked decisions are excluded.
+  `repair_wait_lan` counts only gaps that opened in the wait state.
+  A new observation after inactivity starts a separate activity window.
 
-* `ndp_status` reports current gauges. `client_active` excludes conflicts.
-  `neighbor_only` counts usable mappings with no recent client activity.
-  `neighbor_lost` counts formerly learned mappings now absent, excluding
-  conflicts. An active client may have lost its mapping, so the gauges
-  are not additive. `ndp_stats` retains cumulative transition counters.
-* `ndp_neighbors` keeps `idle_s` for cache age since the last positive
-  observation. It adds `client_active`, `client_idle_s`, `dad_idle_s` and
-  `neighbor_idle_s` (including loss). Time fields without evidence are
-  omitted. A passive client observation does not establish gateway reachability.
+### Create-only repairs
 
-* `observed` means passive evidence only, including entries whose kernel
-  mapping disappeared. `neighbor` means a usable kernel mapping was seen.
-  Neither state implies a successful active gateway check.
-* `conflict` means a different MAC claimed the address. The original mapping
-  stays visible during a dispute. Each MAC change restarts a 30-second
-  quiet period. After that period, a new source packet or valid DAD from
-  the stable MAC starts a fresh binding without inheriting prior verification.
-  Repeated neighbor dumps alone cannot resolve a dispute. Alternating MACs
-  remain ineligible for repairs. These observations do not authenticate a
-  client. A repair still requires a fresh solicited LAN reply.
-* Counters cover the current observer lifetime. `neighbor_learned` and
-  `neighbor_lost` count transitions. `capacity_drops` counts rejected
-  observations, and `source_drops` counts packet socket drops sampled every
-  ten seconds. Only trusted operators should have access to address/MAC data.
+In verification mode, odhcpd previews eligible operations by default. Set
+`option ndp_prime_repair '1'` on the downstream interface to enable
+create-only repairs. Normal NDP relay learning, temporary probe routes
+and direct NA responses remain independent of this switch. Changing the switch
+recreates the observer and resets its counters.
 
-Check LAN neighbors, /128 routes and WAN proxies separately. To stop
-observation, verification and repairs, remove `ndp_prime` and reload odhcpd.
+Opt-in requires a working verifier, route learning, a current master
+and an active conflict-free client. Only a persistent gap with a fresh
+post-gap LAN reply qualifies. A conflicting /128, unusable existing
+neighbor or MAC mismatch blocks creation. No deletes or replacements.
+Each scan can request at most one exclusive creation per downstream
+per monotonic second. Recheck before progressing from a missing LAN
+neighbor (STALE) to a metric-1024 /128 to a WAN proxy. Try each part
+at most once per continuous gap. A failed step does not trigger a
+blind retry or rollback of unrelated state.
 
-### Testing NDP changes
+* `ndp_status` reports effective `repair_enabled` and `repair_pending`.
+* In `ndp_relay_events`, `decision` and `planned_action` describe the plan.
+  `action` lists only attempted operations. A final guard veto retains
+  `decision=create` with `result=skipped`, an empty action and a reason.
+  `repair_blocked` sums `repair_plan_blocked` and `repair_guard_blocked`.
+  Neither counts as a write attempt. A deferred decision retains the
+  planned part without consuming the per-gap attempt. Pending writes
+  carry their own address, MAC, part and event ID. Confirmation updates
+  the counters even if the 64-entry display history has wrapped.
+  A short gap can close before any operation qualifies. Preview decisions
+  identify the next missing component without sending a Netlink write.
+* `ndp_stats` separates waits, blocked decisions and previews from attempts
+  by component, acknowledgments and errors. The next complete dump checks
+  the acknowledged part (verified or missing). A failed or unavailable
+  check is unknown. Restored after write records full observed recovery
+  after an acknowledgment. Other services may have contributed.
+
+### Socket buffers and diagnostics
+
+For a downstream relay, the default `ndp_sndbuf_kib` request is 1024 KiB.
+On Linux this normally gives a 2 MiB send buffer on the ICMPv6 probe
+socket. Set the option to 0 to retain the kernel default. A change of
+the effective request reopens the interface's NDP sockets on reload.
+The master interface retains the OS default. This option leaves the
+probe rate, address discovery and system-wide sysctls unchanged.
+
+The route event listener requests 4 MiB of receive space (normally 8 MiB
+reported by Linux). Kernel limits may reduce either buffer. Check info
+logs for actual sizes and ten-minute probe totals. The send error count
+includes all failed probe sends. Overrun warnings count notifications,
+not the number of lost messages. After receive loss the daemon requests
+an IPv6 address refresh and a delayed neighbor refresh. This is a
+best-effort replay of existing entries, not validation of silent hosts.
+
+## NDP tests
 
 The daemon and host tests link the same `ndp-core` library. Run the
 portable tests with a C11 compiler and CMake, without an OpenWrt SDK.
@@ -615,10 +616,9 @@ cmake --build build-ndp
 (cd build-ndp && ctest --output-on-failure)
 ```
 
-| Module | Responsibility |
-| --- | --- |
-| `ndp-ns`, `ndp-verify` | Parse solicitations and verify ICMPv6 replies. |
-| `ndp-cache`, `ndp-prime` | Manage activity, observation and client probes. |
-| `ndp-path`, `ndp-route`, `ndp-discovery`, `ndp-upstream` | Select a route, classify evidence and verify the upstream path. |
-| `ndp-integrity`, `ndp-repair` | Audit kernel state, plan repairs and confirm acknowledged writes. |
-| `ndp-dump`, `ndp-compat` | Serialize ubus views and handle optional kernel filters. |
+To run the socket option smoke test without root privileges:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tests/relay-buffer.c -o ./build-relay-test
+./build-relay-test
+```
