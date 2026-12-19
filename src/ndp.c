@@ -31,6 +31,11 @@
 
 #include "dhcpv6.h"
 #include "odhcpd.h"
+#include "ndp-prime.h"
+#include "relay-buffer.h"
+#include "ndp-compat.h"
+#include "ndp-wan.h"
+#include "ndp-ns.h"
 
 
 static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *info);
@@ -62,14 +67,33 @@ static bool ndp_have_master(void)
 	return ndp_is_master_dev(0);
 }
 
+/* Aggregate across interfaces without retaining interface pointers on reload. */
+static unsigned long probe_attempts, probe_errors;
+
+static void report_probes(struct uloop_timeout *timer)
+{
+	if (probe_attempts)
+		info("NDP probes: attempts=%lu send_errors=%lu", probe_attempts, probe_errors);
+
+	probe_attempts = probe_errors = 0;
+	uloop_timeout_set(timer, 600000);
+}
+
+static struct uloop_timeout probe_report = { .cb = report_probes };
+
+uint32_t ndp_probe_cookie[2];
+
 /* Initialize NDP-proxy */
 int ndp_init(void)
 {
 	int ret = 0;
 
+	odhcpd_urandom(ndp_probe_cookie, sizeof(ndp_probe_cookie));
 	if (netlink_add_netevent_handler(&ndp_netevent_handler) < 0) {
 		error("Failed to add ndp netevent handler");
 		ret = -1;
+	} else {
+		uloop_timeout_set(&probe_report, 600000);
 	}
 
 	return ret;
@@ -77,25 +101,17 @@ int ndp_init(void)
 
 int ndp_setup_interface(struct interface *iface, bool enable)
 {
-	/* Drop everything */
-	static const struct sock_filter bpf_drop_filter[] = {
-		BPF_STMT(BPF_RET | BPF_K, 0),
-	};
-	static const struct sock_fprog bpf_drop = {
-		.len = ARRAY_SIZE(bpf_drop_filter),
-		.filter = (struct sock_filter *)bpf_drop_filter,
-	};
-
 	/* Filter ICMPv6 messages of type neighbor solicitation */
 	static const struct sock_filter bpf[] = {
-		/* ETH_P_ALL is needed for locally generated NS on the master interface. */
+		/* ETH_P_ALL is required to receive locally generated WAN NS. */
 		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, SKF_AD_OFF + SKF_AD_PROTOCOL),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ETH_P_IPV6, 0, 5),
-		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, offsetof(struct ip6_hdr, ip6_nxt)),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_ICMPV6, 0, 3),
-		BPF_STMT(BPF_LD | BPF_B | BPF_ABS, sizeof(struct ip6_hdr) +
+		/* Queue optimization only. ndp_ns_parse validates the packet independently. */
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, offsetof(struct ip6_hdr, ip6_nxt)),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (IPPROTO_ICMPV6 << 8) | 255, 0, 3),
+		BPF_STMT(BPF_LD | BPF_H | BPF_ABS, sizeof(struct ip6_hdr) +
 			 offsetof(struct icmp6_hdr, icmp6_type)),
-		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ND_NEIGHBOR_SOLICIT, 0, 1),
+		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ND_NEIGHBOR_SOLICIT << 8, 0, 1),
 		BPF_STMT(BPF_RET | BPF_K, 0xffffffff),
 		BPF_STMT(BPF_RET | BPF_K, 0),
 	};
@@ -106,30 +122,41 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 
 	int ret = 0, procfd;
 	bool dump_neigh = false, keep;
+	int sndbuf = ndp_send_request(iface->master, iface->ndp_sndbuf_kib);
 	char procbuf[64];
 
 	enable = enable && (iface->ndp == MODE_RELAY);
 
 	/*
-	 * Keep the existing sockets if the ifindex and master role are unchanged.
+	 * Keep the existing sockets if the device, master role and send buffer match.
 	 * Re-creating them would drop the packets still queued in the old ones.
 	 */
 	keep = enable && iface->ndp_event.uloop.fd >= 0 && iface->ndp_ping_fd >= 0 &&
 	       iface->ndp_sock_ifindex == iface->ifindex &&
-	       iface->ndp_sock_master == iface->master;
+	       iface->ndp_sock_sndbuf == sndbuf && iface->ndp_sock_master == iface->master;
 
 	snprintf(procbuf, sizeof(procbuf), "/proc/sys/net/ipv6/conf/%s/proxy_ndp", iface->ifname);
 	procfd = open(procbuf, O_WRONLY);
 
 	if (procfd < 0) {
+		if (enable || iface->ndp_event.uloop.fd >= 0)
+			warn("Cannot open %s: %m", procbuf);
 		ret = -1;
 		goto out;
 	}
 
-	if (keep) {
-		if (write(procfd, "1\n", 2) < 0) {}
-		goto out;
+	if (enable || iface->ndp_event.uloop.fd >= 0) {
+		ssize_t n = write(procfd, enable ? "1\n" : "0\n", 2);
+		if (n != 2) {
+			warn("Cannot set %s to %d: %s", procbuf, enable,
+			     n < 0 ? strerror(errno) : "short write");
+			ret = -1;
+			if (enable)
+				goto out;
+		}
 	}
+	if (keep)
+		goto out;
 
 	if (iface->ndp_ping_fd >= 0) {
 		close(iface->ndp_ping_fd);
@@ -141,20 +168,15 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 		close(iface->ndp_event.uloop.fd);
 		iface->ndp_event.uloop.fd = -1;
 
-		if (!enable)
-			if (write(procfd, "0\n", 2) < 0) {}
-
 		dump_neigh = true;
 	}
 
 	if (enable) {
 		struct sockaddr_ll ll;
 		struct packet_mreq mreq;
-		struct icmp6_filter filt;
 		uint16_t protocol = htons(iface->master ? ETH_P_ALL : ETH_P_IPV6);
+		struct icmp6_filter filt;
 		int val = 2;
-
-		if (write(procfd, "1\n", 2) < 0) {}
 
 		/* Open ICMPv6 socket */
 		iface->ndp_ping_fd = socket(AF_INET6, SOCK_RAW | SOCK_CLOEXEC, IPPROTO_ICMPV6);
@@ -162,6 +184,17 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 			error("socket(AF_INET6): %m");
 			ret = -1;
 			goto out;
+		}
+
+		if (sndbuf) {
+			int actual = relay_buffer(iface->ndp_ping_fd, SO_SNDBUF, sndbuf);
+
+			if (actual < 0)
+				warn("NDP SO_SNDBUF on %s: %m", iface->ifname);
+			else if (actual < 2 * sndbuf)
+				warn("NDP SO_SNDBUF on %s limited to %d bytes", iface->ifname, actual);
+			else
+				info("NDP SO_SNDBUF on %s: %d bytes", iface->ifname, actual);
 		}
 
 		if (setsockopt(iface->ndp_ping_fd, SOL_SOCKET, SO_BINDTODEVICE,
@@ -203,45 +236,22 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 			goto out;
 		}
 
-
-		iface->ndp_event.uloop.fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, protocol);
+		/* Protocol zero prevents cross-interface delivery during setup. */
+		iface->ndp_event.uloop.fd = socket(AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 		if (iface->ndp_event.uloop.fd < 0) {
 			error("socket(AF_PACKET): %m");
 			ret = -1;
 			goto out;
 		}
 
-#ifdef PACKET_RECV_TYPE
-		int pktt = (1 << PACKET_HOST) | (1 << PACKET_MULTICAST);
-		if (iface->master)
-			pktt |= 1 << PACKET_OUTGOING;
-		if (setsockopt(iface->ndp_event.uloop.fd, SOL_PACKET, PACKET_RECV_TYPE,
-				&pktt, sizeof(pktt)) < 0) {
+		int filtered = ndp_packet_types(iface->ndp_event.uloop.fd, iface->master);
+		if (filtered < 0) {
 			error("setsockopt(PACKET_RECV_TYPE): %m");
 			ret = -1;
 			goto out;
 		}
-#endif
+		iface->ndp_packet_filter = filtered;
 
-		/*
-		 * AF_PACKET sockets can receive packets as soon as they are
-		 * created, so make sure we don't accept anything...
-		 */
-		if (setsockopt(iface->ndp_event.uloop.fd, SOL_SOCKET, SO_ATTACH_FILTER,
-			       &bpf_drop, sizeof(bpf_drop))) {
-			error("setsockopt(SO_ATTACH_FILTER): %m");
-			ret = -1;
-			goto out;
-		}
-
-		/* ...and remove stray packets... */
-		while (true) {
-			char null[1];
-			if (recv(iface->ndp_event.uloop.fd, null, sizeof(null), MSG_DONTWAIT | MSG_TRUNC) < 0)
-				break;
-		}
-
-		/* ...until the real filter is installed */
 		if (setsockopt(iface->ndp_event.uloop.fd, SOL_SOCKET, SO_ATTACH_FILTER,
 			       &bpf_prog, sizeof(bpf_prog))) {
 			error("setsockopt(SO_ATTACH_FILTER): %m");
@@ -272,9 +282,31 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 			goto out;
 		}
 
+		if (iface->master) {
+			struct wan_ns *w = calloc(1, sizeof(*w));
+
+			if (!w) {
+				error("Cannot allocate WAN NS counters on %s", iface->name);
+				ret = -1;
+				goto out;
+			}
+			free(iface->wan_ns);
+			iface->wan_ns = w;
+		} else {
+			free(iface->lan_ns);
+			iface->lan_ns = calloc(1, sizeof(*iface->lan_ns));
+			if (!iface->lan_ns) {
+				error("Cannot allocate LAN NS budget on %s", iface->name);
+				ret = -1;
+				goto out;
+			}
+		}
+		iface->dad_limit = (struct dad_limit){};
+		iface->ndp_event.owner = iface;
 		iface->ndp_event.handle_dgram = handle_solicit;
 		odhcpd_register(&iface->ndp_event);
 		iface->ndp_sock_ifindex = iface->ifindex;
+		iface->ndp_sock_sndbuf = sndbuf;
 		iface->ndp_sock_master = iface->master;
 
 		/* If we already were enabled dump is unnecessary, if not do dump */
@@ -290,6 +322,7 @@ int ndp_setup_interface(struct interface *iface, bool enable)
  out:
 	if (ret < 0) {
 		if (iface->ndp_event.uloop.fd >= 0) {
+			uloop_fd_delete(&iface->ndp_event.uloop);
 			close(iface->ndp_event.uloop.fd);
 			iface->ndp_event.uloop.fd = -1;
 		}
@@ -299,6 +332,16 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 			iface->ndp_ping_fd = -1;
 		}
 	}
+
+	if (!enable || ret || iface->master) {
+		free(iface->lan_ns);
+		iface->lan_ns = NULL;
+	}
+	if (!enable || ret || !iface->master) {
+		free(iface->wan_ns);
+		iface->wan_ns = NULL;
+	}
+	prime_setup(iface, enable && !ret && !ndp_is_master_dev(iface->ifindex));
 
 	if (procfd >= 0)
 		close(procfd);
@@ -346,11 +389,16 @@ static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *i
 		if (ndp_is_master_dev(iface->ifindex))
 			break;
 
+		if (!add || (info->neigh.state & NUD_FAILED))
+			prime_observe(iface, &info->neigh.dst.in6, NULL, PRIME_LOST);
+
 		if (add &&
 		    !(info->neigh.state &
 		      (NUD_REACHABLE|NUD_STALE|NUD_DELAY|NUD_PROBE|NUD_PERMANENT|NUD_NOARP)))
 			break;
 
+		if (add)
+			prime_observe(iface, &info->neigh.dst.in6, info->neigh.mac, PRIME_NEIGHBOR);
 		setup_addr_for_relaying(&info->neigh.dst.in6, iface, add);
 		setup_route(&info->neigh.dst.in6, iface, add);
 
@@ -364,12 +412,15 @@ static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *i
 
 /* Send an ICMP-ECHO. This is less for actually pinging but for the
  * neighbor cache to be kept up-to-date. */
-static void ping6(struct in6_addr *addr,
+static bool ping6(struct in6_addr *addr,
 		struct interface *iface)
 {
 	struct sockaddr_in6 dest = { .sin6_family = AF_INET6, .sin6_addr = *addr , };
 	struct icmp6_hdr echo = { .icmp6_type = ICMP6_ECHO_REQUEST };
-	struct iovec iov = { .iov_base = &echo, .iov_len = sizeof(echo) };
+	struct iovec iov[] = {
+		{ .iov_base = &echo, .iov_len = sizeof(echo) },
+		{ .iov_base = ndp_probe_cookie, .iov_len = sizeof(ndp_probe_cookie) },
+	};
 	char ipbuf[INET6_ADDRSTRLEN];
 
 	inet_ntop(AF_INET6, addr, ipbuf, sizeof(ipbuf));
@@ -378,13 +429,17 @@ static void ping6(struct in6_addr *addr,
 	netlink_setup_route(addr, 128, iface->ifindex, NULL, 128, true);
 
 	/* Use link-local address as source for RFC 4861 compliance and macOS compatibility */
-	odhcpd_try_send_with_src(iface->ndp_ping_fd, &dest, &iov, 1, iface);
+	++probe_attempts;
+	bool sent = odhcpd_try_send_with_src(iface->ndp_ping_fd, &dest, iov, ARRAY_SIZE(iov), iface) >= 0;
+	if (!sent)
+		++probe_errors;
 
 	netlink_setup_route(addr, 128, iface->ifindex, NULL, 128, false);
+	return sent;
 }
 
 /* Send a Neighbor Advertisement. */
-static void send_na(struct in6_addr *to_addr,
+static bool send_na(struct in6_addr *to_addr,
 		struct interface *iface, struct in6_addr *for_addr,
 		const uint8_t *mac)
 {
@@ -408,110 +463,174 @@ static void send_na(struct in6_addr *to_addr,
 	debug("Answering NS to %s on %s", ipbuf, iface->ifname);
 
 	/* Use link-local address as source for RFC 4861 compliance and macOS compatibility */
-	odhcpd_try_send_with_src(iface->ndp_ping_fd, &dest, &iov, 1, iface);
+	return odhcpd_try_send_with_src(iface->ndp_ping_fd, &dest, &iov, 1, iface) >= 0;
 }
 
-/* AF_PACKET bypasses the kernel's ICMPv6 validation. Validate every
- * unicast NS before sending a manual proxy advertisement. */
-static bool valid_unicast_ns(const struct ip6_hdr *ip6, size_t len)
+/* Restrict the new local TX path to addresses on the shared link. */
+static bool local_target(struct interface *master, const struct in6_addr *target)
 {
-	const uint8_t *p = (const uint8_t *)(ip6 + 1);
-	size_t plen = ntohs(ip6->ip6_plen);
-	uint32_t sum = plen + IPPROTO_ICMPV6;
-	const uint8_t *addresses = (const uint8_t *)&ip6->ip6_src;
+	struct interface *iface;
+	bool onlink = false;
 
-	if (plen < sizeof(struct nd_neighbor_solicit) ||
-			plen > len - sizeof(*ip6) ||
-			!IN6_ARE_ADDR_EQUAL(&ip6->ip6_dst,
-				&((const struct nd_neighbor_solicit *)p)->nd_ns_target))
-		return false;
+	avl_for_each_element(&interfaces, iface, avl) {
+		for (size_t i = 0; i < iface->addr6_len; i++) {
+			const struct odhcpd_ipaddr *ip = &iface->addr6[i];
 
-	for (size_t i = 0; i < 32; i += 2)
-		sum += ((uint32_t)addresses[i] << 8) | addresses[i + 1];
-	for (size_t i = 0; i + 1 < plen; i += 2)
-		sum += ((uint32_t)p[i] << 8) | p[i + 1];
-	if (plen & 1)
-		sum += (uint32_t)p[plen - 1] << 8;
-	while (sum >> 16)
-		sum = (sum & 0xffff) + (sum >> 16);
-	if (sum != 0xffff)
-		return false;
-
-	for (size_t i = sizeof(struct nd_neighbor_solicit); i < plen;) {
-		if (plen - i < 2 || !p[i + 1] ||
-				(size_t)p[i + 1] * 8 > plen - i)
-			return false;
-		i += (size_t)p[i + 1] * 8;
+			if (IN6_ARE_ADDR_EQUAL(target, &ip->addr.in6))
+				return false;
+			if (iface == master && ip->prefix_len && ip->prefix_len <= 128 &&
+			    !odhcpd_bmemcmp(target, &ip->addr.in6, ip->prefix_len))
+				onlink = true;
+		}
 	}
-	return true;
+	return onlink;
+}
+
+/* Each AF_PACKET socket sees its own copy. Pick one relay per device,
+ * preferring the master regardless of logical interface ordering. */
+static bool relay_owner(const struct interface *iface)
+{
+	struct interface *c, *first = NULL;
+
+	avl_for_each_element(&interfaces, c, avl) {
+		if (c->ndp != MODE_RELAY || c->ifindex != iface->ifindex)
+			continue;
+		if (c->master)
+			return c == iface;
+		if (!first && c->ndp_event.uloop.fd >= 0)
+			first = c;
+	}
+	return first == iface;
 }
 
 /* Handle solicitations */
 static void handle_solicit(void *addr, void *data, size_t len,
 		struct interface *iface, _o_unused void *dest)
 {
-	struct ip6_hdr *ip6 = data;
-	struct nd_neighbor_solicit *req = (struct nd_neighbor_solicit*)&ip6[1];
+	struct ndp_ns ns;
 	struct sockaddr_ll *ll = addr;
 	struct interface *c;
 	char ipbuf[INET6_ADDRSTRLEN];
 	uint8_t mac[6];
-	bool is_self_sent;
+	struct wan_ns *w = iface->wan_ns;
+	bool tx = ll->sll_pkttype == PACKET_OUTGOING;
+	struct lan_limit *lan = iface->lan_ns;
 
-	/* Solicitation is for duplicate address detection */
-	bool ns_is_dad = IN6_IS_ADDR_UNSPECIFIED(&ip6->ip6_src);
-
-	/* Don't process solicit messages on non relay interfaces
-	 * Don't forward any non-DAD solicitation for external ifaces
-	 * TODO: check if we should even forward DADs for them */
-	if (iface->ndp != MODE_RELAY || (iface->external && !ns_is_dad))
+	if (!tx && ll->sll_pkttype != PACKET_HOST && ll->sll_pkttype != PACKET_MULTICAST)
 		return;
-
-	if (len < sizeof(*ip6) + sizeof(*req))
-		return; // Invalid total length
-
-	/* RFC4861 §7.1.1: a Neighbor Solicitation MUST be silently discarded
-	 * if the IP Hop Limit field is not 255 or the ICMP Code is non-zero.
-	 * The hop-limit check is what protects against off-link attackers
-	 * forging NS / DAD messages, so it must not be skipped. Because the
-	 * NDP socket is AF_PACKET (not a kernel-managed ICMPv6 socket), we
-	 * have to enforce it ourselves. */
-	if (ip6->ip6_hlim != 255 || req->nd_ns_hdr.icmp6_code != 0)
+	if (iface->ndp != MODE_RELAY || (!w && !lan) || (tx && !w) || !relay_owner(iface))
 		return;
+	if (w) {
+		if (tx)
+			w->tx++;
+		else
+			w->rx++;
+	}
+	if (ll->sll_halen != sizeof(mac) || ndp_ns_parse(data, len, &ns) != NS_OK ||
+	    odhcpd_get_mac(iface, mac)) {
+		if (w)
+			w->invalid++;
+		else
+			lan->invalid++;
+		return;
+	}
+	struct in6_addr *target = &ns.target;
+	bool is_self_sent = !memcmp(ll->sll_addr, mac, sizeof(mac));
+	if ((iface->external && !ns.is_dad) || IN6_IS_ADDR_LINKLOCAL(target) ||
+	    (is_self_sent && !iface->master)) {
+		if (w) {
+			if (tx)
+				w->tx_filtered++;
+			else
+				w->ignored++;
+		}
+		return;
+	}
 
-	if (IN6_IS_ADDR_LINKLOCAL(&req->nd_ns_target) ||
-			IN6_IS_ADDR_LOOPBACK(&req->nd_ns_target) ||
-			IN6_IS_ADDR_MULTICAST(&req->nd_ns_target))
-		return; /* Invalid target */
+	bool global = !tx && !ns.multicast && !ns.is_dad && !IN6_IS_ADDR_LINKLOCAL(&ns.source);
+	if (w && global)
+		w->unicast_global++;
+	if (global && is_self_sent) {
+		if (w)
+			w->global_rejected++;
+		return;
+	}
 
-	inet_ntop(AF_INET6, &req->nd_ns_target, ipbuf, sizeof(ipbuf));
+	if (w) {
+		if (tx) {
+			if (!is_self_sent || ns.is_dad || !local_target(iface, target)) {
+				w->tx_filtered++;
+				return;
+			}
+			if (ns.multicast)
+				w->tx_multicast++;
+			else
+				w->tx_unicast++;
+		} else if (ns.is_dad) {
+			w->dad++;
+		} else if (ns.multicast) {
+			w->multicast++;
+		} else if (!global) {
+			w->unicast_ll++;
+		}
+	}
+
+	/* Local evidence remains useful even when fan-out is suppressed. */
+	if (iface->prime && ns.is_dad)
+		prime_observe(iface, target, ll->sll_addr, PRIME_DAD);
+
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	struct wan_budget *budget;
+	bool probe;
+
+	if (ns.is_dad) {
+		budget = &iface->dad_limit.budget;
+		probe = dad_admit(&iface->dad_limit, target, now);
+	} else if (w) {
+		budget = tx ? &w->out : &w->in;
+		probe = wan_admit(w, tx, target, now);
+	} else {
+		budget = &lan->budget;
+		probe = lan_admit(lan, target, now);
+	}
+
+	inet_ntop(AF_INET6, target, ipbuf, sizeof(ipbuf));
 	debug("Got a NS for %s on %s", ipbuf, iface->name);
-
-	odhcpd_get_mac(iface, mac);
-	is_self_sent = !memcmp(ll->sll_addr, mac, sizeof(mac));
-	if (is_self_sent && !iface->master)
-		return; /* Looped back */
 
 	/* Look for the target downstream. Probing the master would only
 	 * teach us about upstream neighbours, which are not relayed. */
 	avl_for_each_element(&interfaces, c, avl) {
-		if (iface != c && c->ndp == MODE_RELAY && !c->master &&
-				(ns_is_dad || !c->external))
-			ping6(&req->nd_ns_target, c);
+		if (probe && iface->ifindex != c->ifindex && c->ndp == MODE_RELAY &&
+		    !c->master && (ns.is_dad || !c->external) && relay_owner(c)) {
+			bool sent = ping6(target, c);
+
+			budget->probes++;
+			if (!sent)
+				budget->errors++;
+		}
 	}
 
-	/* Catch unicast NS addressed to a proxied target. RFC 4861 permits
-	 * a unicast source address, including an on-link global address.
-	 * The kernel won't answer these and cannot route them either. */
-	if (!IN6_IS_ADDR_MULTICAST(&ip6->ip6_dst) && !is_self_sent &&
-			!ns_is_dad && !IN6_IS_ADDR_MULTICAST(&ip6->ip6_src) &&
-			!IN6_IS_ADDR_LOOPBACK(&ip6->ip6_src) &&
-			valid_unicast_ns(ip6, len)) {
-		bool is_proxy_neigh = netlink_get_interface_proxy_neigh(iface->ifindex,
-				&req->nd_ns_target) == 1;
+	/* Proxy answers are independent of the downstream probe budget. */
+	if (tx || ns.multicast || is_self_sent || ns.is_dad)
+		return;
 
-		if (is_proxy_neigh)
-			send_na(&ip6->ip6_src, iface, &req->nd_ns_target, mac);
+	int proxy = netlink_get_interface_proxy_neigh(iface->ifindex, target);
+	if (proxy == 1) {
+		bool sent = send_na(&ns.source, iface, target, mac);
+
+		if (w && global) {
+			if (sent)
+				w->global_na_sent++;
+			else
+				w->global_na_errors++;
+		}
+	} else if (w && global) {
+		if (proxy < 0)
+			w->global_lookup_errors++;
+		else
+			w->global_no_proxy++;
 	}
 }
 

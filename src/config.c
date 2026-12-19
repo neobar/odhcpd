@@ -16,6 +16,8 @@
 #include <libubox/vlist.h>
 
 #include "odhcpd.h"
+#include "relay-buffer.h"
+#include "ndp-gateway.h"
 #include "router.h"
 #include "dhcpv6-pxe.h"
 #include "dhcpv4.h"
@@ -124,6 +126,12 @@ enum {
 	IFACE_ATTR_RA_PREF64,
 	IFACE_ATTR_NDPROXY_ROUTING,
 	IFACE_ATTR_NDPROXY_SLAVE,
+	IFACE_ATTR_NDP_PRIME,
+	IFACE_ATTR_NDP_PRIME_REPAIR,
+	IFACE_ATTR_PRIME_BOOTSTRAP,
+	IFACE_ATTR_PRIME_GATEWAY,
+	IFACE_ATTR_PRIME_NEXTHOP,
+	IFACE_ATTR_NDP_SNDBUF,
 	IFACE_ATTR_NDP_FROM_LINK_LOCAL,
 	IFACE_ATTR_PREFIX_FILTER,
 	IFACE_ATTR_MAX_PREFERRED_LIFETIME,
@@ -179,6 +187,12 @@ static const struct blobmsg_policy iface_attrs[IFACE_ATTR_MAX] = {
 	[IFACE_ATTR_RA_PREF64] = { .name = "ra_pref64", .type = BLOBMSG_TYPE_STRING },
 	[IFACE_ATTR_NDPROXY_ROUTING] = { .name = "ndproxy_routing", .type = BLOBMSG_TYPE_BOOL },
 	[IFACE_ATTR_NDPROXY_SLAVE] = { .name = "ndproxy_slave", .type = BLOBMSG_TYPE_BOOL },
+	[IFACE_ATTR_PRIME_BOOTSTRAP] = { .name = "ndp_prime_bootstrap", .type = BLOBMSG_TYPE_BOOL },
+	[IFACE_ATTR_PRIME_GATEWAY] = { .name = "ndp_prime_gateway", .type = BLOBMSG_TYPE_STRING },
+	[IFACE_ATTR_PRIME_NEXTHOP] = { .name = "ndp_prime_nexthop", .type = BLOBMSG_TYPE_STRING },
+	[IFACE_ATTR_NDP_PRIME_REPAIR] = { .name = "ndp_prime_repair", .type = BLOBMSG_TYPE_BOOL },
+	[IFACE_ATTR_NDP_PRIME] = { .name = "ndp_prime", .type = BLOBMSG_TYPE_BOOL },
+	[IFACE_ATTR_NDP_SNDBUF] = { .name = "ndp_sndbuf_kib", .type = BLOBMSG_TYPE_INT32 },
 	[IFACE_ATTR_NDP_FROM_LINK_LOCAL] = { .name = "ndp_from_link_local", .type = BLOBMSG_TYPE_BOOL },
 	[IFACE_ATTR_PREFIX_FILTER] = { .name = "prefix_filter", .type = BLOBMSG_TYPE_STRING },
 	[IFACE_ATTR_MAX_PREFERRED_LIFETIME] = { .name = "max_preferred_lifetime", .type = BLOBMSG_TYPE_STRING },
@@ -305,6 +319,8 @@ static void set_interface_defaults(struct interface *iface)
 	iface->ndp = MODE_DISABLED;
 	iface->learn_routes = 1;
 	iface->ndp_from_link_local = true;
+	iface->prime_bootstrap = true;
+	iface->ndp_sndbuf_kib = NDP_SNDBUF_KIB;
 	iface->cached_linklocal_valid = false;
 	iface->dhcp_leasetime = 43200;
 	iface->max_preferred_lifetime = ND_PREFERRED_LIMIT;
@@ -1755,6 +1771,32 @@ int config_parse_interface(void *data, size_t len, const char *name, bool overwr
 
 	if ((c = tb[IFACE_ATTR_NDPROXY_SLAVE]))
 		iface->external = blobmsg_get_bool(c);
+
+	if ((c = tb[IFACE_ATTR_NDP_PRIME]))
+		iface->ndp_prime = blobmsg_get_bool(c);
+	/* A partial netifd update can omit the UCI opt-in. Full reloads
+	 * already clear it in clean_interface(). */
+	if ((c = tb[IFACE_ATTR_NDP_PRIME_REPAIR]))
+		iface->ndp_prime_repair = blobmsg_get_bool(c);
+
+	if ((c = tb[IFACE_ATTR_PRIME_BOOTSTRAP]))
+		iface->prime_bootstrap = blobmsg_get_bool(c);
+
+	const char *gw = tb[IFACE_ATTR_PRIME_GATEWAY] ?
+		blobmsg_get_string(tb[IFACE_ATTR_PRIME_GATEWAY]) : NULL;
+	const char *hop = tb[IFACE_ATTR_PRIME_NEXTHOP] ?
+		blobmsg_get_string(tb[IFACE_ATTR_PRIME_NEXTHOP]) : NULL;
+	if (!prime_gateway_update(&iface->prime_gateway, &iface->prime_nexthop, &iface->prime_auto, gw, hop))
+		warn("Invalid NDP gateway pair on %s, disabling verification and repairs", iface->name);
+
+	if ((c = tb[IFACE_ATTR_NDP_SNDBUF])) {
+		uint32_t kib = blobmsg_get_u32(c);
+
+		if (kib <= 4096)
+			iface->ndp_sndbuf_kib = kib;
+		else
+			warn("Ignoring invalid ndp_sndbuf_kib on %s", iface->name);
+	}
 
 	if ((c = tb[IFACE_ATTR_NDP_FROM_LINK_LOCAL]))
 		iface->ndp_from_link_local = blobmsg_get_bool(c);
