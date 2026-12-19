@@ -73,16 +73,21 @@ static void invalidate_path(struct prime_observer *obs, enum prime_reason reason
 	uloop_timeout_set(&obs->refresh, retry ? retry : 350);
 }
 
-void prime_default_changed(int index, bool unsupported)
+void prime_default_changed(const struct nlmsghdr *h)
 {
 	struct interface *iface;
 
 	avl_for_each_element(&interfaces, iface, avl) {
 		struct prime_observer *obs = iface->prime;
 
-		if (obs && obs->automatic && (!index || !obs->candidate.index ||
-		    index == obs->candidate.index))
-			invalidate_path(obs, unsupported ? PR_ROUTE_UPDATE : PR_ROUTE_CHANGED);
+		if (!obs || !obs->automatic)
+			continue;
+		const struct prime_path *path = obs->scan ? prime_scan_path(obs->scan) : &obs->candidate;
+		if (!path->index)
+			continue;
+		enum prime_reason reason = prime_route_row(path, h, NULL);
+		if (reason != PR_NONE)
+			invalidate_path(obs, reason == PR_ROUTE_CHANGED ? reason : PR_ROUTE_UPDATE);
 	}
 }
 

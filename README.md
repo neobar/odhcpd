@@ -503,8 +503,13 @@ during an unknown scan. Check `repair_enabled` for effective write access.
 | State | Behavior |
 | --- | --- |
 | `ok` | The path has been verified. Normal client checks and opt-in repair may proceed. |
-| `unknown` | Preserve any previously verified path and client state. Continue read-only audits on that path and defer new writes. Examples include a partial dump, timeout, multipath default, source prefix longer than /64, more than 16 candidate routers or a pending challenge. |
+| `unknown` | Preserve any previously verified path and client state. Continue read-only audits on that path and defer new writes. Examples include a partial dump, timeout, a multipath default involving the selected master, an overlapping source prefix longer than /64, more than 16 candidate routers or a pending challenge. |
 | `invalid` | Invalidate the path and pause active checks. Examples include a missing default, next-hop MAC change, lost prefix, conflicting bindings or three consecutive failed **active challenges**. |
+
+Default route scans and change notifications use the same interface and
+source-prefix checks. A multipath group entirely on other links is ignored.
+An applicable group or one with unreadable next-hop membership defers writes
+until a fresh scan can establish a single path. No ECMP member is selected.
 
 Transport failures get up to two fast retries at two-second intervals.
 Repeated scan failures remain unknown and use the normal ten-second
@@ -601,6 +606,8 @@ observation, verification and repairs, remove `ndp_prime` and reload odhcpd.
 
 The daemon and host tests link the same `ndp-core` library. Run the
 portable tests with a C11 compiler and CMake, without an OpenWrt SDK.
+Linux builds also exercise route dumps and notifications using synthetic
+rtnetlink messages, without modifying the host routing table.
 
 ```sh
 cmake -S . -B build-ndp -DNDP_TESTS_ONLY=ON
@@ -612,6 +619,6 @@ cmake --build build-ndp
 | --- | --- |
 | `ndp-ns`, `ndp-verify` | Parse solicitations and verify ICMPv6 replies. |
 | `ndp-cache`, `ndp-prime` | Manage activity, observation and client probes. |
-| `ndp-path`, `ndp-discovery`, `ndp-upstream` | Select a route, classify evidence and verify the upstream path. |
+| `ndp-path`, `ndp-route`, `ndp-discovery`, `ndp-upstream` | Select a route, classify evidence and verify the upstream path. |
 | `ndp-integrity`, `ndp-repair` | Audit kernel state, plan repairs and confirm acknowledged writes. |
 | `ndp-dump`, `ndp-compat` | Serialize ubus views and handle optional kernel filters. |

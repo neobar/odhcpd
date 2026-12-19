@@ -343,8 +343,8 @@ static int handle_rtm_route(struct nlmsghdr *hdr, bool add)
 	if (nla[RTA_OIF])
 		ifindex = nla_get_u32(nla[RTA_OIF]);
 
-	if (!hdr->nlmsg_seq && !rtm->rtm_dst_len && rtm->rtm_table == RT_TABLE_MAIN)
-		prime_default_changed(ifindex, nla[RTA_MULTIPATH] || rtm->rtm_src_len > 64);
+	if (!hdr->nlmsg_seq && !rtm->rtm_dst_len)
+		prime_default_changed(hdr);
 
 	if (rtm->rtm_dst_len == 128 && nla[RTA_DST] &&
 	    (!nla[RTA_PRIORITY] || nla_get_u32(nla[RTA_PRIORITY]) != 128))
