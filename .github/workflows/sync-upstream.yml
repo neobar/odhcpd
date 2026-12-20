@@ -154,7 +154,7 @@ jobs:
           body="The automated sync of openwrt/odhcpd master ${UPSTREAM_SHA} into ${TARGET_BRANCH} failed.
 
           See ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} for the details. Resolve the conflict or build failure, then push the result to ${TARGET_BRANCH} or re-run the Sync upstream odhcpd workflow."
-          existing=$(gh issue list --state open --limit 100 --json number,title --jq --arg title "$title" '.[] | select(.title == $title) | .number' | head -1)
+          existing=$(gh issue list --state open --limit 100 --json number,title | jq -r --arg title "$title" '.[] | select(.title == $title) | .number' | head -1)
           if [ -n "$existing" ]; then
             gh issue comment "$existing" --body "$body"
           else
