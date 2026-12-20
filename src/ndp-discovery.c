@@ -76,59 +76,9 @@ static bool request(struct prime_scan *s, bool route)
 		      (struct sockaddr *)&kernel, sizeof(kernel)) == (ssize_t)req.h.nlmsg_len;
 }
 
-static enum prime_reason route_row(struct prime_scan *s, struct nlmsghdr *h)
+const struct prime_path *prime_scan_path(const struct prime_scan *s)
 {
-	struct rtmsg *rt = NLMSG_DATA(h);
-	struct in6_addr src = {}, hop = {};
-	bool multipath = false, has_src = false;
-	uint32_t table, index = 0, metric = 0;
-	int len;
-
-	if (h->nlmsg_type != RTM_NEWROUTE || h->nlmsg_len < NLMSG_LENGTH(sizeof(*rt)))
-		return PR_INVALID_SNAPSHOT;
-	if (rt->rtm_family != AF_INET6 || rt->rtm_type != RTN_UNICAST || rt->rtm_dst_len)
-		return PR_NONE;
-	table = rt->rtm_table;
-	len = RTM_PAYLOAD(h);
-	for (struct rtattr *a = RTM_RTA(rt); RTA_OK(a, len); a = RTA_NEXT(a, len)) {
-		unsigned n = RTA_PAYLOAD(a);
-		if (a->rta_type == RTA_GATEWAY && n == 16)
-			memcpy(&hop, RTA_DATA(a), 16);
-		else if (a->rta_type == RTA_SRC && n == 16) {
-			memcpy(&src, RTA_DATA(a), 16);
-			has_src = true;
-		} else if (a->rta_type == RTA_OIF && n == 4)
-			memcpy(&index, RTA_DATA(a), 4);
-		else if (a->rta_type == RTA_TABLE && n == 4)
-			memcpy(&table, RTA_DATA(a), 4);
-		else if (a->rta_type == RTA_PRIORITY && n == 4)
-			memcpy(&metric, RTA_DATA(a), 4);
-		else if (a->rta_type == RTA_MULTIPATH)
-			multipath = true;
-		else if (a->rta_type == RTA_GATEWAY || a->rta_type == RTA_SRC ||
-			 a->rta_type == RTA_OIF || a->rta_type == RTA_TABLE || a->rta_type == RTA_PRIORITY)
-			return PR_INVALID_SNAPSHOT;
-	}
-	if (len)
-		return PR_INVALID_SNAPSHOT;
-	if (table != RT_TABLE_MAIN)
-		return PR_NONE;
-	if (multipath)
-		return PR_MULTIPATH;
-	if (!index || (rt->rtm_src_len && !has_src))
-		return PR_INVALID_SNAPSHOT;
-	if (index != (unsigned)s->path.index)
-		return PR_NONE;
-	if (rt->rtm_src_len) {
-		if (rt->rtm_src_len > 64)
-			return PR_SOURCE_SPECIFIC_ROUTE;
-		unsigned bits = rt->rtm_src_len, bytes = bits / 8;
-		if (memcmp(&src, &s->path.source, bytes) ||
-		    (bits % 8 && ((src.s6_addr[bytes] ^ s->path.source.s6_addr[bytes]) >> (8 - bits % 8))))
-			return PR_NONE;
-	}
-	prime_default(&s->routes, &hop, rt->rtm_src_len, metric);
-	return PR_NONE;
+	return &s->path;
 }
 
 static enum prime_reason neighbor_row(struct prime_scan *s, struct nlmsghdr *h)
@@ -222,7 +172,7 @@ static void receive(struct uloop_fd *fd, unsigned int events)
 			}
 			if (h->nlmsg_type == NLMSG_ERROR || h->nlmsg_type == NLMSG_OVERRUN)
 				return done(s, PR_SCAN_ERROR);
-			enum prime_reason reason = s->seq == 1 ? route_row(s, h) : neighbor_row(s, h);
+			enum prime_reason reason = s->seq == 1 ? prime_route_row(&s->path, h, &s->routes) : neighbor_row(s, h);
 			if (reason != PR_NONE)
 				return done(s, reason);
 		}

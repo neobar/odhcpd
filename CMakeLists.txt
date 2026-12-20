@@ -4,6 +4,7 @@ cmake_policy(SET CMP0015 NEW)
 
 # Project Definition
 project(odhcpd LANGUAGES C)
+option(NDP_TESTS_ONLY "Build standalone NDP tests without OpenWrt libraries" OFF)
 # Pure NDP policy is shared by the daemon and portable host tests.
 add_library(ndp-core STATIC
 	src/ndp-ns.c
@@ -12,13 +13,18 @@ add_library(ndp-core STATIC
 	src/ndp-cache.c
 	src/ndp-verify.c
 )
+if(NOT NDP_TESTS_ONLY OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	target_sources(ndp-core PRIVATE src/ndp-route.c)
+endif()
 target_compile_features(ndp-core PUBLIC c_std_11)
 target_compile_options(ndp-core PRIVATE -Os -Wall -Wextra -Werror -Wswitch-enum -Wmissing-declarations)
 
-option(NDP_TESTS_ONLY "Build standalone NDP tests without OpenWrt libraries" OFF)
 if(NDP_TESTS_ONLY)
 	enable_testing()
 	file(GLOB ndp_tests CONFIGURE_DEPENDS tests/*.c)
+	if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		list(APPEND ndp_tests "${CMAKE_CURRENT_SOURCE_DIR}/tests/linux/ndp-route.c")
+	endif()
 	foreach(source IN LISTS ndp_tests)
 		get_filename_component(test_name "${source}" NAME_WE)
 		add_executable(${test_name} "${source}")
