@@ -40,11 +40,20 @@ target_sources(${PROJECT_NAME} PRIVATE
 	src/dhcpv6-pxe.c
 	src/dhcpv6-reg.c
 	src/ndp.c
+	src/ndp-prime.c
+	src/ndp-upstream.c
+	src/ndp-discovery.c
+	src/ndp-integrity.c
+	src/ndp-compat.c
+	src/ndp-dump.c
 	src/netlink.c
 	src/statefiles.c
 	src/router.c
 )
 
+
+set_source_files_properties(src/ndp-dump.c src/ndp-integrity.c src/ndp-prime.c
+	PROPERTIES COMPILE_OPTIONS -Wswitch-enum)
 
 # Compiler Options
 set_target_properties(${PROJECT_NAME} PROPERTIES C_STANDARD 11)

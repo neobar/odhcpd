@@ -28,13 +28,18 @@
 #include <libubox/list.h>
 
 #include "odhcpd.h"
+#include "relay-buffer.h"
+#include "ndp-prime.h"
+#include "ndp-integrity.h"
 
 struct event_socket {
 	struct odhcpd_event ev;
 	struct nl_sock *sock;
-	int sock_bufsize;
+	unsigned long overruns;
+	struct uloop_timeout resync;
 };
 
+static void resync_neighbors(struct uloop_timeout *timer);
 static void handle_rtnl_event(struct odhcpd_event *ev);
 static int cb_rtnl_valid(struct nl_msg *msg, void *arg);
 static void catch_rtnl_err(struct odhcpd_event *e, int error);
@@ -50,12 +55,14 @@ static struct event_socket rtnl_event = {
 		.recv_msgs = handle_rtnl_event,
 	},
 	.sock = NULL,
-	.sock_bufsize = 133120,
+	.resync = { .cb = resync_neighbors },
 };
 
 /* Shut down and free netlink sockets/registration. Safe to call multiple times. */
 static void netlink_shutdown(void)
 {
+	uloop_timeout_cancel(&rtnl_event.resync);
+
 	/* Deregister event and free the event socket */
 	if (rtnl_event.sock) {
 		odhcpd_deregister(&rtnl_event.ev);
@@ -92,8 +99,14 @@ int netlink_init(void)
 
 	rtnl_event.ev.uloop.fd = nl_socket_get_fd(rtnl_event.sock);
 
-	if (nl_socket_set_buffer_size(rtnl_event.sock, rtnl_event.sock_bufsize, 0))
-		goto err;
+	/* Only tune the multicast listener, not the request/reply socket. */
+	int actual = relay_buffer(rtnl_event.ev.uloop.fd, SO_RCVBUF, RTNL_RCVBUF_BYTES);
+	if (actual < 0)
+		warn("Route netlink SO_RCVBUF: %m");
+	else if (actual < 2 * RTNL_RCVBUF_BYTES)
+		warn("Route netlink SO_RCVBUF limited to %d bytes", actual);
+	else
+		info("Route netlink SO_RCVBUF: %d bytes", actual);
 
 	nl_socket_disable_seq_check(rtnl_event.sock);
 
@@ -106,7 +119,10 @@ int netlink_init(void)
 				RTNLGRP_NEIGH, RTNLGRP_LINK, 0))
 		goto err;
 
-	odhcpd_register(&rtnl_event.ev);
+	if (odhcpd_register(&rtnl_event.ev)) {
+		error("Cannot register route netlink listener: %m");
+		goto err;
+	}
 
 	atexit(netlink_shutdown);
 
@@ -141,7 +157,13 @@ static void handle_rtnl_event(struct odhcpd_event *e)
 {
 	struct event_socket *ev_sock = container_of(e, struct event_socket, ev);
 
-	nl_recvmsgs_default(ev_sock->sock);
+	errno = 0;
+	int ret = nl_recvmsgs_default(ev_sock->sock);
+
+	/* libnl-tiny also maps recvmsg ENOBUFS to NLE_NOMEM. */
+	if (ret == -NLE_MSG_OVERFLOW || ret == -NLE_MSG_TRUNC ||
+	    (ret == -NLE_NOMEM && errno == ENOBUFS))
+		catch_rtnl_err(e, ENOBUFS);
 }
 
 static void refresh_iface_addr4(int ifindex)
@@ -321,6 +343,13 @@ static int handle_rtm_route(struct nlmsghdr *hdr, bool add)
 	if (nla[RTA_OIF])
 		ifindex = nla_get_u32(nla[RTA_OIF]);
 
+	if (!hdr->nlmsg_seq && !rtm->rtm_dst_len && rtm->rtm_table == RT_TABLE_MAIN)
+		prime_default_changed(ifindex, nla[RTA_MULTIPATH] || rtm->rtm_src_len > 64);
+
+	if (rtm->rtm_dst_len == 128 && nla[RTA_DST] &&
+	    (!nla[RTA_PRIORITY] || nla_get_u32(nla[RTA_PRIORITY]) != 128))
+		prime_dirty(ifindex, &event_info.rt.dst.in6);
+
 	if (nla[RTA_GATEWAY])
 		nla_memcpy(&event_info.rt.gateway, nla[RTA_GATEWAY],
 				sizeof(event_info.rt.gateway));
@@ -442,12 +471,22 @@ static int handle_rtm_neigh(struct nlmsghdr *hdr, bool add)
 
 	memset(&event_info, 0, sizeof(event_info));
 
+	if (nla[NDA_LLADDR] && nla_len(nla[NDA_LLADDR]) == 6)
+		nla_memcpy(event_info.neigh.mac, nla[NDA_LLADDR], 6);
 	nla_memcpy(&event_info.neigh.dst, nla[NDA_DST], sizeof(event_info.neigh.dst));
 
-	if (IN6_IS_ADDR_LINKLOCAL(&event_info.neigh.dst) ||
-			IN6_IS_ADDR_MULTICAST(&event_info.neigh.dst))
+	if (IN6_IS_ADDR_LINKLOCAL(&event_info.neigh.dst)) {
+		if (!(ndm->ndm_flags & NTF_PROXY))
+			prime_router(ndm->ndm_ifindex, &event_info.neigh.dst.in6,
+				     event_info.neigh.mac, add && (ndm->ndm_state &
+				     (NUD_REACHABLE | NUD_STALE | NUD_DELAY | NUD_PROBE | NUD_PERMANENT)));
+		return NL_SKIP;
+	}
+	if (IN6_IS_ADDR_MULTICAST(&event_info.neigh.dst))
 		return NL_SKIP;
 
+	if (!hdr->nlmsg_seq)
+		prime_dirty(ndm->ndm_ifindex, &event_info.neigh.dst.in6);
 	inet_ntop(AF_INET6, &event_info.neigh.dst, buf, sizeof(buf));
 
 	avl_for_each_element(&interfaces, iface, avl) {
@@ -509,24 +548,30 @@ static int cb_rtnl_valid(struct nl_msg *msg, _o_unused void *arg)
 	return ret;
 }
 
+/* Separate the two dumps: only one can be in flight per netlink socket.
+ * Replay usable downstream entries, never the proxy cleanup dump. */
+static void resync_neighbors(_o_unused struct uloop_timeout *timer)
+{
+	netlink_dump_neigh_table(false);
+}
+
 static void catch_rtnl_err(struct odhcpd_event *e, int error)
 {
 	struct event_socket *ev_sock = container_of(e, struct event_socket, ev);
 
-	if (error != ENOBUFS)
-		goto err;
-
-	/* Double netlink event buffer size */
-	ev_sock->sock_bufsize *= 2;
-
-	if (nl_socket_set_buffer_size(ev_sock->sock, ev_sock->sock_bufsize, 0))
-		goto err;
-
-	netlink_dump_addr_table(true);
-	return;
-
-err:
-	odhcpd_deregister(e);
+	if (!error)
+		return;
+	/* SO_ERROR was consumed by the event loop. Keep the listener
+	 * registered and coalesce resyncs even for non-overflow errors. */
+	if (error == ENOBUFS)
+		ev_sock->overruns++;
+	prime_dirty(0, NULL);
+	if (!ev_sock->resync.pending) {
+		warn("Route netlink: %s (overruns: %lu), refreshing IPv6 state",
+		     strerror(error), ev_sock->overruns);
+		netlink_dump_addr_table(true);
+		uloop_timeout_set(&ev_sock->resync, 500);
+	}
 }
 
 static struct nl_sock *create_socket(int protocol)
@@ -1013,6 +1058,51 @@ out:
 }
 
 
+/* Exclusive creation: never replace a binding that appeared since the dump. */
+int netlink_relay_create(const struct in6_addr *addr, const uint8_t *mac,
+			 int index, unsigned part)
+{
+	int flags = NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL | NLM_F_ACK;
+	struct nl_msg *msg;
+	int ret = -1;
+
+	if (index <= 0 || (part != RELAY_LAN && part != RELAY_ROUTE && part != RELAY_PROXY))
+		return -1;
+	msg = nlmsg_alloc_simple(part == RELAY_ROUTE ? RTM_NEWROUTE : RTM_NEWNEIGH, flags);
+	if (!msg)
+		return -1;
+	if (part == RELAY_ROUTE) {
+		struct rtmsg rt = {
+			.rtm_family = AF_INET6, .rtm_dst_len = 128, .rtm_table = RT_TABLE_MAIN,
+			.rtm_protocol = RTPROT_STATIC, .rtm_scope = RT_SCOPE_LINK,
+			.rtm_type = RTN_UNICAST,
+		};
+
+		if (nlmsg_append(msg, &rt, sizeof(rt), 0) < 0 ||
+		    nla_put(msg, RTA_DST, sizeof(*addr), addr) < 0 ||
+		    nla_put_u32(msg, RTA_OIF, index) < 0 ||
+		    nla_put_u32(msg, RTA_PRIORITY, 1024) < 0)
+			goto out;
+	} else {
+		struct ndmsg nd = {
+			.ndm_family = AF_INET6, .ndm_ifindex = index,
+			.ndm_flags = part == RELAY_PROXY ? NTF_PROXY : 0,
+			.ndm_state = part == RELAY_LAN ? NUD_STALE : 0,
+		};
+
+		if (nlmsg_append(msg, &nd, sizeof(nd), 0) < 0 ||
+		    nla_put(msg, NDA_DST, sizeof(*addr), addr) < 0 ||
+		    (part == RELAY_LAN && nla_put(msg, NDA_LLADDR, 6, mac) < 0))
+			goto out;
+	}
+	ret = nl_send_auto_complete(rtnl_socket, msg);
+	if (ret >= 0)
+		ret = nl_wait_for_ack(rtnl_socket);
+out:
+	nlmsg_free(msg);
+	return ret;
+}
+
 int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
 		const int ifindex, const struct in6_addr *gw,
 		const uint32_t metric, const bool add)
@@ -1153,6 +1243,30 @@ int netlink_setup_addr(struct odhcpd_ipaddr *oaddr,
 		return ret;
 
 	return nl_wait_for_ack(rtnl_socket);
+}
+
+/* A single lookup can run alongside a dump. Its RTM_NEWNEIGH reply
+ * follows the same state and MAC validation as a kernel notification. */
+void netlink_query_router(int ifindex, const struct in6_addr *hop)
+{
+	struct ndmsg nd = { .ndm_family = AF_INET6, .ndm_ifindex = ifindex };
+	struct nl_msg *msg;
+
+	if (!rtnl_event.sock || ifindex <= 0 || !IN6_IS_ADDR_LINKLOCAL(hop))
+		return;
+	msg = nlmsg_alloc_simple(RTM_GETNEIGH, NLM_F_REQUEST);
+	if (!msg) {
+		warn("Cannot allocate NDP next-hop query for ifindex %d", ifindex);
+		return;
+	}
+	int ret = nlmsg_append(msg, &nd, sizeof(nd), 0);
+	if (ret >= 0)
+		ret = nla_put(msg, NDA_DST, sizeof(*hop), hop);
+	if (ret >= 0)
+		ret = nl_send_auto_complete(rtnl_event.sock, msg);
+	if (ret < 0)
+		warn("NDP next-hop query on ifindex %d: %s (%d)", ifindex, nl_geterror(ret), ret);
+	nlmsg_free(msg);
 }
 
 void netlink_dump_neigh_table(const bool proxy)

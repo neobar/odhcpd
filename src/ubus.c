@@ -3,10 +3,13 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <inttypes.h>
+#include <linux/if_packet.h>
 
 #include <libubox/utils.h>
 
 #include "odhcpd.h"
+#include "ndp-prime.h"
+#include "ndp-wan.h"
 #include "dhcpv6.h"
 #include "dhcpv4.h"
 #include "statefiles.h"
@@ -522,7 +525,95 @@ static int handle_remove_active_lease6(struct ubus_context *ctx, _o_unused struc
 	return UBUS_STATUS_OK;
 }
 
+static void dump_wan_ns(struct interface *iface, enum ndp_view view)
+{
+	struct wan_ns *w = iface->wan_ns;
+
+	if (view == NDP_NEIGHBORS || view == NDP_RELAY_EVENTS)
+		return;
+	void *t = blobmsg_open_iface(iface);
+
+	blobmsg_add_string(&b, "mode", "wan_ns");
+	if (view == NDP_STATUS) {
+		blobmsg_add_u8(&b, "packet_type_filter", iface->ndp_packet_filter);
+		blobmsg_add_u32(&b, "dad_rate", DAD_RATE);
+		blobmsg_add_u32(&b, "dad_burst", DAD_BURST);
+		blobmsg_add_u32(&b, "dad_dedup_ms", DAD_MS);
+		blobmsg_add_u32(&b, "rx_rate", WAN_IN_RATE);
+		blobmsg_add_u32(&b, "rx_burst", WAN_IN_BURST);
+		blobmsg_add_u32(&b, "rx_dedup_ms", WAN_IN_MS);
+		blobmsg_add_u32(&b, "tx_rate", WAN_OUT_RATE);
+		blobmsg_add_u32(&b, "tx_burst", WAN_OUT_BURST);
+		blobmsg_add_u32(&b, "tx_dedup_ms", WAN_OUT_MS);
+	} else {
+		struct tpacket_stats stats;
+		socklen_t len = sizeof(stats);
+
+		/* PACKET_STATISTICS resets kernel counters on read. */
+		if (!getsockopt(iface->ndp_event.uloop.fd, SOL_PACKET, PACKET_STATISTICS,
+				&stats, &len))
+			w->socket_drops += stats.tp_drops;
+		blobmsg_add_u64(&b, "socket_drops", w->socket_drops);
+		blobmsg_add_u64(&b, "rx", w->rx);
+		blobmsg_add_u64(&b, "tx", w->tx);
+		blobmsg_add_u64(&b, "invalid", w->invalid);
+		blobmsg_add_u64(&b, "ignored", w->ignored);
+		blobmsg_add_u64(&b, "dad", w->dad);
+		blobmsg_add_u64(&b, "multicast", w->multicast);
+		blobmsg_add_u64(&b, "unicast_ll", w->unicast_ll);
+		blobmsg_add_u64(&b, "unicast_global", w->unicast_global);
+		blobmsg_add_u64(&b, "global_rejected", w->global_rejected);
+		blobmsg_add_u64(&b, "global_no_proxy", w->global_no_proxy);
+		blobmsg_add_u64(&b, "global_lookup_errors", w->global_lookup_errors);
+		blobmsg_add_u64(&b, "global_na_sent", w->global_na_sent);
+		blobmsg_add_u64(&b, "global_na_errors", w->global_na_errors);
+		blobmsg_add_u64(&b, "tx_multicast", w->tx_multicast);
+		blobmsg_add_u64(&b, "tx_unicast", w->tx_unicast);
+		blobmsg_add_u64(&b, "tx_filtered", w->tx_filtered);
+		ndp_dump_budget(&b, "dad_budget", &iface->dad_limit.budget);
+		ndp_dump_budget(&b, "incoming", &w->in);
+		ndp_dump_budget(&b, "outgoing", &w->out);
+	}
+	blobmsg_close_table(&b, t);
+}
+
+static int handle_ndp_observation(struct ubus_context *ctx, _o_unused struct ubus_object *obj,
+				  struct ubus_request_data *req, const char *method,
+				  _o_unused struct blob_attr *msg)
+{
+	struct interface *iface;
+
+	enum ndp_view view;
+	if (!strcmp(method, "ndp_status"))
+		view = NDP_STATUS;
+	else if (!strcmp(method, "ndp_stats"))
+		view = NDP_STATS;
+	else if (!strcmp(method, "ndp_neighbors"))
+		view = NDP_NEIGHBORS;
+	else if (!strcmp(method, "ndp_relay_events"))
+		view = NDP_RELAY_EVENTS;
+	else
+		return UBUS_STATUS_METHOD_NOT_FOUND;
+
+	blob_buf_init(&b, 0);
+	void *table = blobmsg_open_table(&b, "interface");
+	avl_for_each_element(&interfaces, iface, avl) {
+		if (iface->wan_ns)
+			dump_wan_ns(iface, view);
+		else
+			prime_dump(iface, &b, view);
+	}
+	blobmsg_close_table(&b, table);
+	int ret = ubus_send_reply(ctx, req, b.head);
+	blob_buf_free(&b);
+	return ret;
+}
+
 static struct ubus_method main_object_methods[] = {
+	UBUS_METHOD_NOARG("ndp_status", handle_ndp_observation),
+	UBUS_METHOD_NOARG("ndp_neighbors", handle_ndp_observation),
+	UBUS_METHOD_NOARG("ndp_stats", handle_ndp_observation),
+	UBUS_METHOD_NOARG("ndp_relay_events", handle_ndp_observation),
 #ifdef DHCPV4_SUPPORT
 	{ .name = "ipv4leases", .handler = handle_dhcpv4_leases },
 #endif /* DHCPV4_SUPPORT */
