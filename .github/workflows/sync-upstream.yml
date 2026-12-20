@@ -1,0 +1,162 @@
+name: Sync upstream odhcpd
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_URL: https://github.com/openwrt/odhcpd.git
+  TARGET_BRANCH: codex/ndp-relay
+  SYNC_BRANCH: sync/upstream
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target branch
+        uses: actions/checkout@v5
+        with:
+          ref: codex/ndp-relay
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream "$UPSTREAM_URL"
+
+      - name: Tag the last synced head
+        run: |
+          head=$(git rev-parse HEAD)
+          date=$(git show -s --format=%cs HEAD)
+          tag="ndp-relay/${date}"
+          existing=$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)
+          if [ -n "$existing" ] && [ "$existing" != "$head" ]; then
+            tag="${tag}-${head:0:8}"
+            existing=$(git ls-remote --tags origin "refs/tags/${tag}" | cut -f1)
+          fi
+          if [ -z "$existing" ]; then
+            git tag "$tag" "$head"
+            git push origin "refs/tags/${tag}"
+          fi
+
+      - name: Merge upstream master
+        id: merge
+        run: |
+          git fetch upstream master
+          upstream_sha=$(git rev-parse upstream/master)
+          echo "upstream_sha=${upstream_sha}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream is already contained in ${TARGET_BRANCH}."
+            exit 0
+          fi
+          echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          git switch -c "$SYNC_BRANCH"
+          if git merge --no-ff upstream/master -m "Merge openwrt/odhcpd master (${upstream_sha:0:12})"; then
+            echo "conflict=false" >> "$GITHUB_OUTPUT"
+          else
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Upstream merge conflicts; see the issue opened by this job."
+          fi
+
+      - name: Run host tests
+        id: tests
+        if: steps.merge.outputs.needs_sync == 'true' && steps.merge.outputs.conflict == 'false'
+        run: |
+          set +e
+          cmake -S . -B build-ndp -DNDP_TESTS_ONLY=ON &&
+          cmake --build build-ndp &&
+          (cd build-ndp && ctest --output-on-failure) &&
+          cc -std=c11 -Wall -Wextra -Werror tests/relay-buffer.c -o ./build-relay-test &&
+          ./build-relay-test
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Build native daemon
+        id: native
+        if: steps.merge.outputs.needs_sync == 'true' && steps.merge.outputs.conflict == 'false' && steps.tests.outputs.status == '0'
+        run: |
+          if (
+            set -e
+            mkdir -p depends build
+            git clone --depth 1 https://github.com/json-c/json-c.git depends/json-c
+            git clone --depth 1 https://github.com/openwrt/libnl-tiny.git depends/libnl-tiny
+            git clone --depth 1 https://github.com/openwrt/libubox.git depends/libubox
+            git clone --depth 1 https://github.com/openwrt/ubus.git depends/ubus
+            git clone --depth 1 https://github.com/openwrt/uci.git depends/uci
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC_LIBS=OFF \
+              -DDISABLE_EXTRA_LIBS=ON -DBUILD_TESTING=OFF --install-prefix "$PWD/build" \
+              -S depends/json-c -B depends/json-c
+            make -C depends/json-c install
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" --install-prefix "$PWD/build" \
+              -S depends/libnl-tiny -B depends/libnl-tiny
+            make -C depends/libnl-tiny install
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" -DBUILD_LUA=OFF -DBUILD_EXAMPLES=OFF \
+              --install-prefix "$PWD/build" -S depends/libubox -B depends/libubox
+            make -C depends/libubox install
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" -DBUILD_LUA=OFF -DBUILD_STATIC=OFF -DBUILD_EXAMPLES=OFF \
+              --install-prefix "$PWD/build" -S depends/ubus -B depends/ubus
+            make -C depends/ubus install
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" -DBUILD_LUA=OFF -DBUILD_STATIC=OFF \
+              --install-prefix "$PWD/build" -S depends/uci -B depends/uci
+            make -C depends/uci install
+            cmake -DCMAKE_PREFIX_PATH="$PWD/build" -DDHCPV4_SUPPORT=ON -DUBUS=ON \
+              -S . -B build/odhcpd-full
+            make -C build/odhcpd-full
+          ); then
+            echo "status=0" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            echo "status=${status}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push tested sync branch
+        if: steps.merge.outputs.needs_sync == 'true' && steps.merge.outputs.conflict == 'false' && steps.tests.outputs.status == '0' && steps.native.outputs.status == '0'
+        run: git push --force origin "${SYNC_BRANCH}"
+
+      - name: Open or update pull request
+        if: steps.merge.outputs.needs_sync == 'true' && steps.merge.outputs.conflict == 'false' && steps.tests.outputs.status == '0' && steps.native.outputs.status == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          title="Merge upstream odhcpd (${UPSTREAM_SHA:0:12})"
+          body="Automated merge of openwrt/odhcpd master ${UPSTREAM_SHA} into ${TARGET_BRANCH}.
+
+          The host NDP tests and the full native daemon build passed in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}.
+
+          Merge this pull request with a merge commit (not squash or rebase) to keep the upstream history."
+          existing=$(gh pr list --head "$SYNC_BRANCH" --base "$TARGET_BRANCH" --state open --json number --jq '.[0].number')
+          if [ -z "$existing" ]; then
+            gh pr create --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --title "$title" --body "$body"
+          else
+            gh pr edit "$existing" --title "$title" --body "$body"
+          fi
+
+      - name: Report merge or test failure
+        if: steps.merge.outputs.needs_sync == 'true' && (steps.merge.outputs.conflict == 'true' || steps.tests.outputs.status != '0' || steps.native.outputs.status != '0')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_SHA: ${{ steps.merge.outputs.upstream_sha }}
+        run: |
+          title="odhcpd upstream sync failed (${UPSTREAM_SHA:0:12})"
+          body="The automated sync of openwrt/odhcpd master ${UPSTREAM_SHA} into ${TARGET_BRANCH} failed.
+
+          See ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} for the details. Resolve the conflict or build failure, then push the result to ${TARGET_BRANCH} or re-run the Sync upstream odhcpd workflow."
+          existing=$(gh issue list --state open --limit 100 --json number,title --jq --arg title "$title" '.[] | select(.title == $title) | .number' | head -1)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
