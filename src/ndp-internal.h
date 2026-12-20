@@ -6,6 +6,7 @@
 #include "ndp-discovery.h"
 
 struct prime_observer {
+	struct ndp_flights flights;
 	struct interface *iface;
 	struct uloop_fd listener;
 	struct uloop_timeout gc;
@@ -80,6 +81,9 @@ static inline const char *ndp_dump_step_name(enum dump_step step)
 	return "unknown";
 }
 
+void prime_reset_lan(struct prime_observer *obs, enum ndp_reset_reason reason);
+void prime_reset_master(int index, const struct interface *remaining);
+bool prime_on_master(const struct interface *master, const struct in6_addr *target);
 bool prime_eligible(const struct in6_addr *addr);
 int prime_probe_open(struct prime_observer *obs);
 bool prime_send_echo(struct prime_observer *obs, int index, const uint8_t *mac,

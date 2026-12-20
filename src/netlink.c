@@ -498,6 +498,7 @@ static int handle_rtm_neigh(struct nlmsghdr *hdr, bool add)
 
 		event_info.iface = iface;
 		event_info.neigh.state = ndm->ndm_state;
+		event_info.neigh.notification = !hdr->nlmsg_seq;
 		event_info.neigh.flags = ndm->ndm_flags;
 
 		call_netevent_handler_list(add ? NETEV_NEIGH6_ADD : NETEV_NEIGH6_DEL,
@@ -563,6 +564,7 @@ static void catch_rtnl_err(struct odhcpd_event *e, int error)
 		return;
 	/* SO_ERROR was consumed by the event loop. Keep the listener
 	 * registered and coalesce resyncs even for non-overflow errors. */
+	prime_netlink_loss();
 	if (error == ENOBUFS)
 		ev_sock->overruns++;
 	prime_dirty(0, NULL);
@@ -1304,4 +1306,52 @@ void netlink_dump_addr_table(const bool v6)
 	nl_send_auto_complete(rtnl_event.sock, msg);
 
 	nlmsg_free(msg);
+}
+
+/* Exact, non-dumping lookup. A private nonblocking socket keeps missing
+ * replies or late errors out of the event and route mutation sockets. */
+int netlink_incomplete(int index, const struct in6_addr *target)
+{
+	static int fd = -1;
+	static uint32_t seq;
+	struct sockaddr_nl kernel = { .nl_family = AF_NETLINK };
+	struct {
+		struct nlmsghdr h;
+		struct ndmsg nd;
+		struct rtattr attr;
+		struct in6_addr dst;
+	} req = {
+		.h = { .nlmsg_type = RTM_GETNEIGH, .nlmsg_flags = NLM_F_REQUEST,
+		       .nlmsg_len = sizeof(req), .nlmsg_seq = ++seq },
+		.nd = { .ndm_family = AF_INET6, .ndm_ifindex = index },
+		.attr = { .rta_type = NDA_DST, .rta_len = RTA_LENGTH(sizeof(*target)) },
+		.dst = *target,
+	};
+	uint32_t buf[512];
+	struct nlmsghdr *h = (void *)buf;
+	socklen_t len = sizeof(kernel);
+
+	if (fd < 0) {
+		fd = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+		if (fd < 0)
+			return -1;
+	}
+	if (sendto(fd, &req, sizeof(req), 0, (void *)&kernel, len) != (ssize_t)sizeof(req))
+		goto error;
+	ssize_t n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC, (void *)&kernel, &len);
+	if (n < (ssize_t)sizeof(*h) || n > (ssize_t)sizeof(buf) || kernel.nl_pid ||
+	    h->nlmsg_len != (unsigned)n || h->nlmsg_seq != seq ||
+	    h->nlmsg_type != RTM_NEWNEIGH || !nlmsg_valid_hdr(h, sizeof(struct ndmsg)))
+		goto error;
+
+	struct ndmsg *nd = NLMSG_DATA(h);
+	struct nlattr *dst = nlmsg_find_attr(h, sizeof(*nd), NDA_DST);
+	if (nd->ndm_family != AF_INET6 || nd->ndm_ifindex != index ||
+	    (nd->ndm_flags & NTF_PROXY) || !dst || nla_memcmp(dst, target, sizeof(*target)))
+		goto error;
+	return nd->ndm_state == NUD_INCOMPLETE;
+error:
+	close(fd);
+	fd = -1;
+	return -1;
 }

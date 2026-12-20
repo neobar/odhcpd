@@ -8,6 +8,7 @@ option(NDP_TESTS_ONLY "Build standalone NDP tests without OpenWrt libraries" OFF
 # Pure NDP policy is shared by the daemon and portable host tests.
 add_library(ndp-core STATIC
 	src/ndp-ns.c
+	src/ndp-flight.c
 	src/ndp-repair.c
 	src/ndp-path.c
 	src/ndp-cache.c

@@ -28,6 +28,8 @@ struct wan_budget {
 };
 
 struct wan_ns {
+	uint8_t master_mac[6];
+	bool mac_valid;
 	struct wan_budget in, out;
 	struct wan_target incoming[WAN_SLOTS(WAN_IN_RATE, WAN_IN_BURST, WAN_IN_MS)];
 	struct wan_target outgoing[WAN_SLOTS(WAN_OUT_RATE, WAN_OUT_BURST, WAN_OUT_MS)];

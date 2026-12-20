@@ -36,9 +36,11 @@
 #include "ndp-compat.h"
 #include "ndp-wan.h"
 #include "ndp-ns.h"
+#include "ndp-internal.h"
 
 
 static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *info);
+static void resolution_finished(struct interface *iface, struct in6_addr *addr, bool failed);
 static void setup_route(struct in6_addr *addr, struct interface *iface, bool add);
 static void setup_addr_for_relaying(struct in6_addr *addr, struct interface *iface, bool add);
 static void handle_solicit(void *addr, void *data, size_t len,
@@ -120,6 +122,7 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 		.filter = (struct sock_filter *)bpf,
 	};
 
+	int old_master = iface->wan_ns ? iface->ndp_sock_ifindex : 0;
 	int ret = 0, procfd;
 	bool dump_neigh = false, keep;
 	int sndbuf = ndp_send_request(iface->master, iface->ndp_sndbuf_kib);
@@ -333,6 +336,21 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 		}
 	}
 
+	/* The previous socket still identifies the affected master on a role
+	 * change, teardown or rebind. A lifetime-only reload keeps its MAC. */
+	if (old_master && (!enable || ret || !iface->master || old_master != iface->ifindex))
+		prime_reset_master(old_master, NULL);
+	if (enable && !ret && iface->master && iface->wan_ns) {
+		struct wan_ns *w = iface->wan_ns;
+		uint8_t mac[6];
+		bool valid = !odhcpd_get_mac(iface, mac);
+		if (old_master == iface->ifindex &&
+		    (!valid || !w->mac_valid || memcmp(mac, w->master_mac, sizeof(mac))))
+			prime_reset_master(old_master, NULL);
+		if (valid)
+			memcpy(w->master_mac, mac, sizeof(mac));
+		w->mac_valid = valid;
+	}
 	if (!enable || ret || iface->master) {
 		free(iface->lan_ns);
 		iface->lan_ns = NULL;
@@ -357,7 +375,19 @@ static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *i
 	if (!iface || iface->ndp == MODE_DISABLED)
 		return;
 
+	/* RTM_NEWADDR also reports lifetime renewals. Only the refreshed
+	 * address list can tell us whether a master's /64 disappeared. */
 	switch (event) {
+	case NETEV_ADDR6LIST_CHANGE:
+		if (iface->master && iface->ndp == MODE_RELAY)
+			prime_reset_master(iface->ifindex, iface);
+		break;
+	case NETEV_IFINDEX_CHANGE:
+		if (iface->wan_ns)
+			prime_reset_master(iface->ndp_sock_ifindex, NULL);
+		if (iface->prime)
+			prime_reset_lan(iface->prime, NDP_RESET_INTERFACE);
+		break;
 	case NETEV_ADDR6_DEL:
 		add = false;
 		netlink_dump_neigh_table(false);
@@ -367,6 +397,8 @@ static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *i
 		if (ndp_is_master_dev(iface->ifindex))
 			break;
 
+		if (add && iface->prime)
+			ndp_flight_end(&iface->prime->flights, &info->addr.in6, ndp_flight_ms(), false);
 		setup_addr_for_relaying(&info->addr.in6, iface, add);
 		break;
 	case NETEV_NEIGH6_DEL:
@@ -389,8 +421,11 @@ static void ndp_netevent_cb(unsigned long event, struct netevent_handler_info *i
 		if (ndp_is_master_dev(iface->ifindex))
 			break;
 
-		if (!add || (info->neigh.state & NUD_FAILED))
+		if (!add || (info->neigh.state & NUD_FAILED)) {
+			if (info->neigh.notification)
+				resolution_finished(iface, &info->neigh.dst.in6, add);
 			prime_observe(iface, &info->neigh.dst.in6, NULL, PRIME_LOST);
+		}
 
 		if (add &&
 		    !(info->neigh.state &
@@ -503,7 +538,43 @@ static bool relay_owner(const struct interface *iface)
 	return first == iface;
 }
 
-/* Handle solicitations */
+static bool unknown_target(struct interface *master, struct interface *lan,
+			   const struct in6_addr *addr)
+{
+	struct prime_observer *obs = lan->prime;
+
+	if (!obs || obs->ifindex != lan->ifindex || obs->cache.count == PRIME_CAPACITY ||
+	    !prime_eligible(addr))
+		return false;
+	for (unsigned i = 0; i < obs->cache.count; i++)
+		if (IN6_ARE_ADDR_EQUAL(&obs->cache.entries[i].addr, addr))
+			return false;
+	return prime_on_master(master, addr);
+}
+
+/* Consume at most one previously admitted request on a live FAILED
+ * transition. Do not arm a flight for this send or react to dump rows. */
+static void resolution_finished(struct interface *lan, struct in6_addr *addr, bool failed)
+{
+	struct interface *master;
+	if (!lan->prime)
+		return;
+	struct ndp_flights *f = &lan->prime->flights;
+	int index = ndp_flight_end(f, addr, ndp_flight_ms(), failed);
+	if (!index || lan->external || lan->master || !relay_owner(lan))
+		return;
+	avl_for_each_element(&interfaces, master, avl) {
+		if (master->ifindex != index || !master->master || !master->wan_ns ||
+		    master->external || !relay_owner(master) || !unknown_target(master, lan, addr))
+			continue;
+		f->retries++;
+		master->wan_ns->in.probes++;
+		if (!ping6(addr, lan))
+			master->wan_ns->in.errors++;
+		break;
+	}
+}
+
 static void handle_solicit(void *addr, void *data, size_t len,
 		struct interface *iface, _o_unused void *dest)
 {
@@ -579,9 +650,7 @@ static void handle_solicit(void *addr, void *data, size_t len,
 	if (iface->prime && ns.is_dad)
 		prime_observe(iface, target, ll->sll_addr, PRIME_DAD);
 
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	uint64_t now = (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+	uint64_t now = ndp_flight_ms();
 	struct wan_budget *budget;
 	bool probe;
 
@@ -604,8 +673,15 @@ static void handle_solicit(void *addr, void *data, size_t len,
 	avl_for_each_element(&interfaces, c, avl) {
 		if (probe && iface->ifindex != c->ifindex && c->ndp == MODE_RELAY &&
 		    !c->master && (ns.is_dad || !c->external) && relay_owner(c)) {
-			bool sent = ping6(target, c);
+			bool track = ndp_flight_candidate(&ns, w != NULL, tx) &&
+				     unknown_target(iface, c, target);
+			if (track && ndp_flight_join(&c->prime->flights, c->ifindex, iface->ifindex,
+						     target, now, netlink_incomplete))
+				continue;
 
+			bool sent = ping6(target, c);
+			if (track && sent)
+				ndp_flight_start(&c->prime->flights, iface->ifindex, target, now);
 			budget->probes++;
 			if (!sent)
 				budget->errors++;

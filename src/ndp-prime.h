@@ -20,6 +20,7 @@ enum prime_event {
 
 struct nlmsghdr;
 void prime_default_changed(const struct nlmsghdr *h);
+void prime_netlink_loss(void);
 void prime_dirty(int index, const struct in6_addr *addr);
 void prime_router(int index, const struct in6_addr *addr, const uint8_t *mac, bool usable);
 void prime_setup(struct interface *iface, bool enable);

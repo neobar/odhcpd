@@ -189,6 +189,33 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 	if (!obs)
 		goto out;
 	c = &obs->cache;
+	if (status)
+		blobmsg_add_u32(buf, "flight_timeout_ms", NDP_FLIGHT_MS);
+	if (status || stats)
+		blobmsg_add_u32(buf, "flight_capacity", NDP_FLIGHT_MAX);
+	if (stats) {
+		const struct ndp_flights *f = &obs->flights;
+		blobmsg_add_u32(buf, "flight_active", ndp_flight_active(f, ndp_flight_ms()));
+		blobmsg_add_u32(buf, "flight_high_watermark", f->high_watermark);
+		blobmsg_add_u64(buf, "flight_started", f->started);
+		blobmsg_add_u64(buf, "flight_merged", f->merged);
+		blobmsg_add_u64(buf, "flight_evidence", f->evidence);
+		blobmsg_add_u64(buf, "flight_expired", f->expired);
+		blobmsg_add_u64(buf, "flight_full", f->full);
+		blobmsg_add_u64(buf, "flight_uncertain", f->uncertain);
+		blobmsg_add_u64(buf, "flight_retries", f->retries);
+		const struct ndp_reset_stats *r = &iface->flight_resets;
+		uint64_t total = 0;
+		for (unsigned i = 0; i < NDP_RESET_COUNT; i++)
+			total += r->by_reason[i];
+		blobmsg_add_u64(buf, "flight_resets", total);
+		blobmsg_add_u64(buf, "flight_reset_prefix", r->by_reason[NDP_RESET_PREFIX]);
+		blobmsg_add_u64(buf, "flight_reset_interface", r->by_reason[NDP_RESET_INTERFACE]);
+		blobmsg_add_u64(buf, "flight_reset_socket", r->by_reason[NDP_RESET_SOCKET]);
+		blobmsg_add_u64(buf, "flight_reset_netlink", r->by_reason[NDP_RESET_NETLINK]);
+		blobmsg_add_u64(buf, "flight_reset_config", r->by_reason[NDP_RESET_CONFIG]);
+		blobmsg_add_u64(buf, "flight_reset_entries", r->entries);
+	}
 	blobmsg_add_string(buf, "device", iface->ifname);
 	bool verify = obs->probe.fd >= 0 && (!obs->automatic || obs->wan);
 	blobmsg_add_string(buf, "mode", verify ? "verify" : obs->automatic ? "discover" : "observe");

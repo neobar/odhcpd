@@ -35,6 +35,47 @@ bool prime_eligible(const struct in6_addr *addr)
 	return address_scope(addr) == ON_LINK;
 }
 
+bool prime_on_master(const struct interface *master, const struct in6_addr *target)
+{
+	time_t now = odhcpd_time();
+	for (size_t i = 0; i < master->addr6_len; i++) {
+		const struct odhcpd_ipaddr *ip = &master->addr6[i];
+		if (ip->prefix_len == 64 && !ip->tentative &&
+		    ip->preferred_lt > (uint32_t)now && !memcmp(target, &ip->addr.in6, 8))
+			return true;
+	}
+	return false;
+}
+
+void prime_reset_lan(struct prime_observer *obs, enum ndp_reset_reason reason)
+{
+	ndp_flight_reset(&obs->flights, &obs->iface->flight_resets, reason,
+			 ndp_flight_ms(), 0, NULL, NULL);
+}
+
+void prime_reset_master(int index, const struct interface *remaining)
+{
+	struct interface *lan;
+	uint64_t now = ndp_flight_ms();
+
+	if (index <= 0)
+		return;
+	avl_for_each_element(&interfaces, lan, avl)
+		if (lan->prime)
+			ndp_flight_reset(&lan->prime->flights, &lan->flight_resets,
+					 remaining ? NDP_RESET_PREFIX : NDP_RESET_INTERFACE,
+					 now, index, remaining ? prime_on_master : NULL, remaining);
+}
+
+void prime_netlink_loss(void)
+{
+	struct interface *iface;
+
+	avl_for_each_element(&interfaces, iface, avl)
+		if (iface->prime)
+			prime_reset_lan(iface->prime, NDP_RESET_NETLINK);
+}
+
 /* Local addresses must not be retained as clients. */
 static bool refresh_scope(struct prime_entry *e, time_t now)
 {
@@ -137,6 +178,11 @@ static void probe_ready(struct uloop_fd *fd, _o_unused unsigned int events)
 			continue;
 		if (prime_upstream_reply(obs, now, from.sll_ifindex, from.sll_addr, p, n))
 			continue;
+		if (from.sll_ifindex == obs->ifindex && n >= 64 && p[40] == 136 && p[7] == 255) {
+			struct in6_addr target;
+			memcpy(&target, p + 48, sizeof(target));
+			ndp_flight_end(&obs->flights, &target, (uint64_t)now * 1000, false);
+		}
 		if (obs->automatic && !obs->wan)
 			continue;
 		if (from.sll_ifindex != obs->ifindex && from.sll_ifindex != obs->wan)
@@ -290,6 +336,8 @@ void prime_observe(struct interface *iface, const struct in6_addr *addr,
 	    (event != PRIME_LOST && !prime_eligible(addr)))
 		return;
 	time_t now = odhcpd_time();
+	if (event != PRIME_LOST)
+		ndp_flight_end(&obs->flights, addr, (uint64_t)now * 1000, false);
 	unsigned expired = prime_record(&obs->cache, addr, mac, event, now);
 	if (expired)
 		relay_expired_waiting_lan(obs->audit, addr, expired, now);
@@ -314,11 +362,18 @@ static void maintenance(struct uloop_timeout *timer)
 		cache->entries[i] = cache->entries[--cache->count];
 		cache->expired++;
 	}
-	if (!getsockopt(obs->listener.fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len))
+	bool lost = false;
+	if (!getsockopt(obs->listener.fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len)) {
 		obs->drops += stats.tp_drops;
+		lost |= stats.tp_drops != 0;
+	}
 	if (obs->probe.fd >= 0 &&
-	    !getsockopt(obs->probe.fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len))
+	    !getsockopt(obs->probe.fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len)) {
 		obs->probe_drops += stats.tp_drops;
+		lost |= stats.tp_drops != 0;
+	}
+	if (lost)
+		prime_reset_lan(obs, NDP_RESET_SOCKET);
 	uloop_timeout_set(timer, 10000);
 }
 
@@ -396,8 +451,10 @@ void prime_setup(struct interface *iface, bool enable)
 
 	if (enable && odhcpd_get_mac(iface, mac)) {
 		warn("Cannot read MAC for NDP observer on %s: %m", iface->name);
-		if (same)
+		if (same) {
+			prime_reset_lan(obs, NDP_RESET_INTERFACE);
 			return;
+		}
 		enable = false;
 	}
 	if (same && !memcmp(mac, obs->mac, 6)) {
@@ -405,6 +462,8 @@ void prime_setup(struct interface *iface, bool enable)
 		return;
 	}
 	if (obs) {
+		bool changed = !enable || obs->ifindex != iface->ifindex || memcmp(mac, obs->mac, 6);
+		prime_reset_lan(obs, changed ? NDP_RESET_INTERFACE : NDP_RESET_CONFIG);
 		uloop_timeout_cancel(&obs->refresh);
 		prime_scan_cancel(obs->scan);
 		if (obs->probe.fd >= 0) {
