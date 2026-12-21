@@ -1,26 +1,28 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "ndp-internal.h"
 
+static const char *write_veto(const struct relay_audit *a, const struct prime_entry *e, time_t now)
+{
+	const char *reason = relay_write_veto(a);
+
+	if (reason)
+		return reason;
+	if (!relay_tracked(a, e, now))
+		return "untracked";
+	if (!relay_needed(&e->relay, now))
+		return "no_longer_needed";
+	if (!prime_repair_context(a->lan, a->wan, &a->gateway, &e->addr))
+		return "context_changed";
+	return NULL;
+}
+
 static void apply_step(struct relay_audit *a, struct prime_entry *e, struct relay_event *ev,
 		       time_t now)
 {
 	unsigned part = ev->part;
 
 	/* Keep the plan for diagnostics. A veto is not a kernel attempt. */
-	if (!a->repair)
-		ev->reason = "disabled";
-	else if (a->hold)
-		ev->reason = "path_on_hold";
-	else if (a->dirty)
-		ev->reason = "snapshot_changed";
-	else if (a->pending.id)
-		ev->reason = "write_pending";
-	else if (!relay_tracked(a, e, now))
-		ev->reason = "untracked";
-	else if (!relay_needed(&e->relay, now))
-		ev->reason = "no_longer_needed";
-	else if (!prime_repair_context(a->lan, a->wan, &a->gateway, &e->addr))
-		ev->reason = "context_changed";
+	ev->reason = write_veto(a, e, now);
 	if (ev->reason) {
 		ev->result = RESULT_SKIPPED;
 		a->guard_blocked++;

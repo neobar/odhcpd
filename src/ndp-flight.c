@@ -31,10 +31,14 @@ bool ndp_flight_join(struct ndp_flights *f, int lan, int master, const struct in
 	struct ndp_flight *s = lookup(f, target, now);
 	if (!s)
 		return false;
-	int state = s->master == master ? incomplete(lan, target) : 0;
+	if (s->master != master) {
+		s->master = 0;
+		return false;
+	}
+	int state = incomplete(lan, target);
+	if (state < 0)
+		f->uncertain++;
 	if (state != 1) {
-		if (state < 0)
-			f->uncertain++;
 		s->master = 0;
 		return false;
 	}

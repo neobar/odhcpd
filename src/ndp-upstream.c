@@ -42,8 +42,8 @@ static void prime_set_state(struct prime_observer *obs, enum prime_reason reason
 		if (obs->wan)
 			reset_router(obs);
 	}
-	relay_hold(obs->audit, policy->state != PRIME_OK);
 	obs->reason = reason;
+	relay_hold(obs->audit, !prime_path_allows_repair(obs));
 	if (previous == reason)
 		return;
 	if (policy->level <= LOG_WARNING)
@@ -177,9 +177,7 @@ static void challenge(struct prime_observer *obs, bool ns)
 	}
 	obs->challenge_until = odhcpd_time() + PRIME_CHALLENGE_S;
 	/* Keep the outage reason visible across retries, until the result changes. */
-	if (obs->reason == PR_NONE || obs->reason == PR_DISCOVERING ||
-	    obs->reason == PR_VERIFIED || obs->reason == PR_ROUTE_UPDATE ||
-	    obs->reason == PR_CHECKING_ROUTER || obs->reason == PR_CHECKING_GATEWAY)
+	if (!prime_policy(obs->reason)->fault)
 		prime_set_state(obs, ns ? PR_CHECKING_ROUTER : PR_CHECKING_GATEWAY);
 }
 
@@ -365,8 +363,12 @@ void prime_upstream_start(struct prime_observer *obs)
 
 void prime_upstream_refresh(struct prime_observer *obs)
 {
-	if (!obs->automatic)
-		query_router(obs);
-	else if (!obs->refresh.pending)
+	if (!obs->automatic) {
+		/* Retry missing resources without discarding a healthy listener. */
+		if (!obs->audit)
+			start_verification(obs);
+		else
+			query_router(obs);
+	} else if (!obs->refresh.pending)
 		refresh_path(&obs->refresh);
 }

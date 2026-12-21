@@ -36,16 +36,7 @@ if(NDP_TESTS_ONLY)
 	return()
 endif()
 
-add_executable(${PROJECT_NAME})
-target_link_libraries(${PROJECT_NAME} PRIVATE ndp-core)
-target_sources(${PROJECT_NAME} PRIVATE
-	src/odhcpd.c
-	src/config.c
-	src/db.c
-	src/dhcpv6.c
-	src/dhcpv6-ia.c
-	src/dhcpv6-pxe.c
-	src/dhcpv6-reg.c
+set(ndp_runtime_sources
 	src/ndp.c
 	src/ndp-interface.c
 	src/ndp-events.c
@@ -57,6 +48,19 @@ target_sources(${PROJECT_NAME} PRIVATE
 	src/ndp-compat.c
 	src/ndp-dump.c
 	src/netlink.c
+)
+
+add_executable(${PROJECT_NAME})
+target_link_libraries(${PROJECT_NAME} PRIVATE ndp-core)
+target_sources(${PROJECT_NAME} PRIVATE
+	src/odhcpd.c
+	src/config.c
+	src/db.c
+	src/dhcpv6.c
+	src/dhcpv6-ia.c
+	src/dhcpv6-pxe.c
+	src/dhcpv6-reg.c
+	${ndp_runtime_sources}
 	src/statefiles.c
 	src/router.c
 )
@@ -142,6 +146,9 @@ if(NDP_INTEGRATION_TESTS)
 	ndp_integration(ndp-lifecycle src/ndp-interface.c src/ndp-prime.c)
 	ndp_integration(ndp-neighbor-query src/netlink.c)
 	ndp_integration(dhcpv6-handover src/dhcpv6-ia.c)
+	ndp_integration(ndp-netns src/odhcpd.c ${ndp_runtime_sources})
+	target_compile_definitions(ndp-netns PRIVATE main=odhcpd_main)
+	set_tests_properties(ndp-netns PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 25)
 endif()
 
 # Installation

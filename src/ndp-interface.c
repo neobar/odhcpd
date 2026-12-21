@@ -257,6 +257,12 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 				ret = -1;
 				goto out;
 			}
+			/* A socket replacement alone does not change the device.
+			 * Retain the previous identity for ndp_update_master(). */
+			if (old_master == iface->ifindex && iface->wan_ns) {
+				w->mac_valid = iface->wan_ns->mac_valid;
+				memcpy(w->master_mac, iface->wan_ns->master_mac, sizeof(w->master_mac));
+			}
 			free(iface->wan_ns);
 			iface->wan_ns = w;
 		} else {

@@ -1340,8 +1340,16 @@ int netlink_incomplete(int index, const struct in6_addr *target)
 		goto error;
 	ssize_t n = recvfrom(fd, buf, sizeof(buf), MSG_TRUNC, (void *)&kernel, &len);
 	if (n < (ssize_t)sizeof(*h) || n > (ssize_t)sizeof(buf) || kernel.nl_pid ||
-	    h->nlmsg_len != (unsigned)n || h->nlmsg_seq != seq ||
-	    h->nlmsg_type != RTM_NEWNEIGH || !nlmsg_valid_hdr(h, sizeof(struct ndmsg)))
+	    h->nlmsg_len != (unsigned)n || h->nlmsg_seq != seq)
+		goto error;
+	/* A neighbor can disappear between admission and lookup. A matching
+	 * negative answer is conclusive for this request and is never cached. */
+	if (h->nlmsg_type == NLMSG_ERROR && nlmsg_valid_hdr(h, sizeof(struct nlmsgerr))) {
+		const struct nlmsgerr *err = NLMSG_DATA(h);
+		if (err->error == -ENOENT || err->error == -ESRCH)
+			return 0;
+	}
+	if (h->nlmsg_type != RTM_NEWNEIGH || !nlmsg_valid_hdr(h, sizeof(struct ndmsg)))
 		goto error;
 
 	struct ndmsg *nd = NLMSG_DATA(h);

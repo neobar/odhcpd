@@ -496,7 +496,21 @@ and neighbor bindings. The daemon logs pauses and recovery. In `ndp_status`,
 
 `discovery_state` controls write eligibility in automatic mode.
 `discovery` gives the specific reason. A verified router may remain visible
-during an unknown scan. Check `repair_enabled` for effective write access.
+during an unknown scan. The `discovery_action` field groups diagnostics by
+their handling. A reason change within the same policy retains the same
+write restrictions. The diagnostic name alone never authorizes a repair.
+
+| Action | Effect |
+| --- | --- |
+| `pending`, `settling` | Wait for verification or let route notifications settle. |
+| `verified` | Allow the audit to evaluate clients and repair candidates. |
+| `retry` | Preserve evidence, hold writes and retry within the fast retry budget. |
+| `unavailable` | Preserve evidence and wait for the next maintenance pass. |
+| `invalidate`, `internal_error` | Clear an invalid path. An inconsistent scan result is logged as an error. |
+
+`repair_enabled` describes whether repair is currently allowed. A write still
+requires an eligible client, a confirmed gap, a conflict-free plan and a
+final context check.
 
 | State | Behavior |
 | --- | --- |
@@ -689,7 +703,15 @@ cmake --build build-ndp
 
 On Linux with daemon build dependencies installed, run the integration
 tests separately. They exercise write guards, link changes, a read-only
-loopback neighbor query and DHCPv6 lease handover across DUIDs.
+loopback neighbor query, serialized health and DHCPv6 lease handover
+across DUIDs.
+
+The `ndp-netns` test needs permission to create a Linux network namespace
+and access to `/dev/net/tun`. It creates two private TAP devices, exercises
+socket recreation and observer replacement, and waits for two real
+neighbor failures to verify a single follow-up. CTest reports a skip when
+network namespace creation is unavailable. The test never falls back to
+the caller's network namespace.
 
 ```sh
 cmake -S . -B build-integration -DNDP_INTEGRATION_TESTS=ON

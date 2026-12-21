@@ -54,10 +54,17 @@ int main(void)
 	assert(!e.relay.attempted && !a.pending.id);
 
 	valid = true;
+	assert(!relay_mode_veto(&a) && !relay_write_veto(&a));
+	a.failed = true;
+	assert(!relay_fresh(&a, &e, 102));
+	assert(!strcmp(relay_write_veto(&a), "snapshot_failed"));
+	a.failed = false;
+	assert(relay_fresh(&a, &e, 102));
 	a.hold = true;
 	assert(apply(&a, &e, 103).result == RESULT_SKIPPED);
 	a.hold = false;
 	a.dirty = true;
+	assert(!relay_mode_veto(&a) && !strcmp(relay_write_veto(&a), "snapshot_changed"));
 	assert(apply(&a, &e, 104).result == RESULT_SKIPPED);
 	a.dirty = false;
 	assert(!calls && !a.pending.id);
