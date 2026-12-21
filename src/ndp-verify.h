@@ -1,11 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 
 #include "ndp-prime.h"
 #include <string.h>
-
-#define VERIFY_INTERVAL 300
-#define VERIFY_RETRY 30
 
 enum verify_stage { VERIFY_IDLE, WAIT_NA, SEND_ECHO, WAIT_ECHO, VERIFIED };
 

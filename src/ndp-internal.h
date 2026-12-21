@@ -65,10 +65,15 @@ struct relay_audit {
 	uint64_t missing_lan, missing_route, missing_proxy;
 };
 
+/* UNKNOWN paths may still be observed, but never authorize new writes. */
+static inline bool prime_path_allows_repair(const struct prime_observer *obs)
+{
+	return obs->wan > 0 && (!obs->automatic || prime_policy(obs->reason)->state == PRIME_OK);
+}
+
 static inline bool relay_tracked(const struct relay_audit *a, const struct prime_entry *e, time_t now)
 {
-	return a->wan && prime_active(e, now) && !memcmp(&e->addr, &a->gateway, 8) &&
-	       !IN6_ARE_ADDR_EQUAL(&e->addr, &a->gateway);
+	return a->wan && prime_client_on_path(e, &a->gateway, now);
 }
 
 static inline const char *ndp_dump_step_name(enum dump_step step)
@@ -80,6 +85,13 @@ static inline const char *ndp_dump_step_name(enum dump_step step)
 	}
 	return "unknown";
 }
+
+extern struct netevent_handler ndp_netevent_handler;
+void ndp_update_master(struct interface *iface, int old_master, bool enabled);
+bool ndp_is_master_dev(int ifindex);
+void ndp_resolution_finished(struct interface *lan, struct in6_addr *addr, bool failed);
+void ndp_handle_solicit(void *addr, void *data, size_t len, struct interface *iface, void *dest);
+void relay_record_step(struct relay_audit *a, struct prime_entry *e, struct relay_event *ev);
 
 void prime_reset_lan(struct prime_observer *obs, enum ndp_reset_reason reason);
 void prime_reset_master(int index, const struct interface *remaining);

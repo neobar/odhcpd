@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 
 #include "ndp-prime.h"
 #include <string.h>
@@ -27,8 +28,6 @@ bool relay_current(const struct relay_state *s, time_t now);
 bool relay_needed(const struct relay_state *s, time_t now);
 enum repair_decision repair_plan(struct relay_state *s, time_t now, bool enabled,
 				 bool blocked, bool defer, unsigned *part);
-
-#define RELAY_HISTORY 64
 
 struct relay_row {
 	struct in6_addr addr;

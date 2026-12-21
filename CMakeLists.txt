@@ -47,6 +47,9 @@ target_sources(${PROJECT_NAME} PRIVATE
 	src/dhcpv6-pxe.c
 	src/dhcpv6-reg.c
 	src/ndp.c
+	src/ndp-interface.c
+	src/ndp-events.c
+	src/ndp-write.c
 	src/ndp-prime.c
 	src/ndp-upstream.c
 	src/ndp-discovery.c

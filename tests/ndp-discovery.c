@@ -67,8 +67,11 @@ int main(void)
 	assert(prime_fallback(&next, &last, true) == PR_NO_GLOBAL_ROUTER_NEIGHBOR);
 	assert(prime_fallback(&next, &last, false) == PR_BOOTSTRAP_DISABLED);
 	for (unsigned i = 0; i < PR_COUNT; i++)
-		assert(prime_policy(i)->name && (i == PR_INVALID_SCAN_RESULT ||
+		assert(prime_reason_name(i) && (i == PR_INVALID_SCAN_RESULT ||
 		       prime_policy(i) != prime_policy(PR_INVALID_SCAN_RESULT)));
+	assert(prime_policy(PR_SCAN_TIMEOUT) == prime_policy(PR_SCAN_INTERRUPTED));
+	assert(strcmp(prime_reason_name(PR_SCAN_TIMEOUT), prime_reason_name(PR_SCAN_INTERRUPTED)));
+	assert(prime_policy(PR_COUNT) == prime_policy(PR_INVALID_SCAN_RESULT));
 	unsigned streak = 0;
 	assert(prime_scan_retry_ms(PR_SCAN_TIMEOUT, &streak) == 2000);
 	assert(prime_scan_retry_ms(PR_SCAN_INTERRUPTED, &streak) == 2000);

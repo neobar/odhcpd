@@ -12,6 +12,12 @@ bool prime_active(const struct prime_entry *entry, time_t now)
 	       now - entry->last_client_activity < PRIME_CLIENT_IDLE;
 }
 
+bool prime_client_on_path(const struct prime_entry *entry, const struct in6_addr *gateway, time_t now)
+{
+	return prime_active(entry, now) && !memcmp(&entry->addr, gateway, 8) &&
+	       !IN6_ARE_ADDR_EQUAL(&entry->addr, gateway);
+}
+
 bool prime_prefix_update(struct prime_entry *e, bool present, time_t now)
 {
 	if (e->prefix_deadline && now >= e->prefix_deadline)
@@ -127,7 +133,7 @@ unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 	else {
 		if (!prime_active(entry, now)) {
 			expired = prime_expired_wait(entry, now);
-			verification_reset(&entry->check, now + 2);
+			verification_reset(&entry->check, now + PRIME_LEARN_DELAY_S);
 			relay_reset(&entry->relay);
 		}
 		entry->last_client_activity = now;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,12 +49,12 @@ enum prime_reason {
 };
 
 struct prime_policy {
-	const char *name;
 	enum prime_state state;
 	unsigned retry_ms; /* Zero uses the normal maintenance interval. */
 	int level;
 };
 
+const char *prime_reason_name(enum prime_reason reason);
 const struct prime_policy *prime_policy(enum prime_reason reason);
 unsigned prime_scan_retry_ms(enum prime_reason reason, unsigned *streak);
 const char *prime_state_name(enum prime_state state);

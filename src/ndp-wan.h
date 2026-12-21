@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 
 #include <netinet/in.h>
 #include <stdbool.h>
@@ -8,12 +9,6 @@
 
 /* Per relay master. Separate budgets protect local discovery from WAN floods.
  * Capacity covers a full burst plus all refills during one cooldown. */
-#define WAN_IN_RATE 128U
-#define WAN_IN_BURST 256U
-#define WAN_IN_MS 750U
-#define WAN_OUT_RATE 8U
-#define WAN_OUT_BURST 16U
-#define WAN_OUT_MS 3000U
 #define WAN_SLOTS(rate, burst, ms) ((burst) + ((rate) * (ms) + 999) / 1000)
 
 struct wan_target {
@@ -39,14 +34,6 @@ struct wan_ns {
 	uint64_t global_na_sent, global_na_errors;
 	uint64_t tx_multicast, tx_unicast, tx_filtered;
 };
-
-#define DAD_RATE 16U
-#define DAD_BURST 32U
-#define DAD_MS 750U
-
-#define LAN_NS_RATE 32U
-#define LAN_NS_BURST 64U
-#define LAN_NS_MS 750U
 
 struct lan_limit {
 	struct wan_budget budget;

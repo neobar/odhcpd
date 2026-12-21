@@ -199,7 +199,7 @@ struct prime_scan *prime_scan_start(const struct prime_path *input, prime_scan_c
 	relay_buffer(s->fd.fd, SO_RCVBUF, RTNL_RCVBUF_BYTES);
 	s->strict = ndp_strict_dump(s->fd.fd);
 	if (uloop_fd_add(&s->fd, ULOOP_READ) || !request(s, true) ||
-	    uloop_timeout_set(&s->timeout, 2000)) {
+	    uloop_timeout_set(&s->timeout, NDP_DUMP_TIMEOUT_MS)) {
 		prime_scan_cancel(s);
 		return NULL;
 	}
