@@ -44,7 +44,7 @@ bool relay_current(const struct relay_state *s, time_t now)
 
 bool relay_needed(const struct relay_state *s, time_t now)
 {
-	return relay_current(s, now) && s->requested && recent_reply(s, now);
+	return s->missing && relay_current(s, now) && s->requested && recent_reply(s, now);
 }
 
 enum repair_decision repair_plan(struct relay_state *s, time_t now, bool enabled,

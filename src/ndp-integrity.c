@@ -81,7 +81,7 @@ static void finish(struct relay_audit *a, bool ok)
 					e->check.due = now;
 			}
 			unsigned part;
-			bool defer = a->hold || a->dirty || a->last_write == now || a->pending.id;
+			bool defer = a->last_write == now || relay_write_veto(a);
 			enum repair_decision decision = repair_plan(s, now, a->repair, r->blocked, defer, &part);
 			if (decision == REPAIR_DEFER)
 				retry = true;

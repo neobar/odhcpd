@@ -106,6 +106,13 @@ static bool ipv6_enabled(void)
 	return true;
 }
 
+/* Run only after entering the network namespace served by these sockets. */
+int odhcpd_init_io(void)
+{
+	ioctl_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	return ioctl_sock < 0 ? -1 : netlink_init();
+}
+
 int main(int argc, char **argv)
 {
 	int opt;
@@ -158,11 +165,7 @@ int main(int argc, char **argv)
 
 	uloop_init();
 
-	ioctl_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-	if (ioctl_sock < 0)
-		return 4;
-
-	if (netlink_init())
+	if (odhcpd_init_io())
 		return 4;
 
 	if (ipv6_enabled()) {

@@ -21,16 +21,11 @@ static void dump_parts(struct blob_buf *buf, const char *key, unsigned bits)
 	blobmsg_close_array(buf, array);
 }
 
-static bool fresh(const struct relay_audit *a, const struct prime_entry *e, time_t now)
-{
-	return !a->failed && relay_tracked(a, e, now) && relay_current(&e->relay, now);
-}
-
 static void relay_dump_entry(const struct relay_audit *a, const struct prime_entry *e,
 		      struct blob_buf *buf, time_t now)
 {
 	const struct relay_state *s = &e->relay;
-	bool known = fresh(a, e, now);
+	bool known = relay_fresh(a, e, now);
 	bool needed = known && relay_needed(s, now);
 
 	blobmsg_add_string(buf, "integrity", !prime_active(e, now) ? "inactive" :
@@ -61,7 +56,7 @@ static void relay_dump(const struct relay_audit *a, struct blob_buf *buf, enum n
 
 			if (!prime_active(e, now))
 				continue;
-			if (!fresh(a, e, now))
+			if (!relay_fresh(a, e, now))
 				unknown++;
 			else if (e->relay.missing) {
 				incomplete++;
@@ -70,7 +65,7 @@ static void relay_dump(const struct relay_audit *a, struct blob_buf *buf, enum n
 				complete++;
 			}
 		}
-		blobmsg_add_string(buf, "integrity_mode", !a->wan ? "paused" : a->repair && !a->hold ? "repair" : "monitor");
+		blobmsg_add_string(buf, "integrity_mode", !a->wan ? "paused" : relay_mode_veto(a) ? "monitor" : "repair");
 		blobmsg_add_u8(buf, "repair_pending", a->pending.id != 0);
 		blobmsg_add_u32(buf, "relay_complete", complete);
 		blobmsg_add_u32(buf, "relay_incomplete", incomplete);
@@ -191,8 +186,9 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 	c = &obs->cache;
 	if (status)
 		blobmsg_add_u32(buf, "flight_timeout_ms", NDP_FLIGHT_MS);
-	if (status || stats)
+	if (status || stats) {
 		blobmsg_add_u32(buf, "flight_capacity", NDP_FLIGHT_MAX);
+	}
 	if (stats) {
 		const struct ndp_flights *f = &obs->flights;
 		blobmsg_add_u32(buf, "flight_active", ndp_flight_active(f, ndp_flight_ms()));
@@ -223,6 +219,7 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 	if (obs->automatic) {
 		const struct prime_policy *policy = prime_policy(obs->reason);
 		blobmsg_add_string(buf, "discovery", prime_reason_name(obs->reason));
+		blobmsg_add_string(buf, "discovery_action", policy->action);
 		blobmsg_add_string(buf, "discovery_state", prime_state_name(policy->state));
 		blobmsg_add_u8(buf, "bootstrap_enabled", obs->bootstrap);
 		blobmsg_add_u64(buf, "bootstrap_probes", obs->bootstrap_probes);
@@ -236,8 +233,8 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 		blobmsg_add_string(buf, "gateway_source", origins[obs->verified_path.origin]);
 		blobmsg_add_u32(buf, "gateway_check_age_s", now - obs->checked_at);
 	}
-	blobmsg_add_u8(buf, "repair_enabled", verify && obs->audit && obs->repair &&
-		       prime_path_allows_repair(obs));
+	bool enabled = verify && prime_path_allows_repair(obs) && !relay_mode_veto(obs->audit);
+	blobmsg_add_u8(buf, "repair_enabled", enabled);
 	blobmsg_add_u32(buf, "entries", c->count);
 	if (obs->audit)
 		relay_dump(obs->audit, buf, view, now);

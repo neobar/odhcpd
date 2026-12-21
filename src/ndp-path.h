@@ -49,6 +49,8 @@ enum prime_reason {
 };
 
 struct prime_policy {
+	const char *action;
+	bool fault;
 	enum prime_state state;
 	unsigned retry_ms; /* Zero uses the normal maintenance interval. */
 	int level;

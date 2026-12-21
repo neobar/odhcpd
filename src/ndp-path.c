@@ -10,13 +10,13 @@ enum path_action {
 };
 
 static const struct prime_policy policies[] = {
-	[PATH_PENDING] = { PRIME_UNKNOWN, 0, LOG_DEBUG },
-	[PATH_VERIFIED] = { PRIME_OK, 0, LOG_DEBUG },
-	[PATH_SETTLING] = { PRIME_UNKNOWN, NDP_SETTLE_MS, LOG_DEBUG },
-	[PATH_RETRY] = { PRIME_UNKNOWN, NDP_RETRY_MS, LOG_WARNING },
-	[PATH_UNAVAILABLE] = { PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PATH_INVALID] = { PRIME_INVALID, 0, LOG_WARNING },
-	[PATH_BUG] = { PRIME_INVALID, 0, LOG_ERR },
+	[PATH_PENDING] = { "pending", false, PRIME_UNKNOWN, 0, LOG_DEBUG },
+	[PATH_VERIFIED] = { "verified", false, PRIME_OK, 0, LOG_DEBUG },
+	[PATH_SETTLING] = { "settling", false, PRIME_UNKNOWN, NDP_SETTLE_MS, LOG_DEBUG },
+	[PATH_RETRY] = { "retry", true, PRIME_UNKNOWN, NDP_RETRY_MS, LOG_WARNING },
+	[PATH_UNAVAILABLE] = { "unavailable", true, PRIME_UNKNOWN, 0, LOG_WARNING },
+	[PATH_INVALID] = { "invalidate", true, PRIME_INVALID, 0, LOG_WARNING },
+	[PATH_BUG] = { "internal_error", true, PRIME_INVALID, 0, LOG_ERR },
 };
 
 static const struct {

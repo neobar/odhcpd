@@ -3,8 +3,7 @@
 #include <net/if.h>
 #include "../../src/ndp-internal.h"
 
-/* An absent loopback peer must not suppress probes. Repeat after the
- * socket was closed on the first failed exact RTM_GETNEIGH request. */
+/* No peer on loopback. A confirmed miss is not a socket failure. */
 int main(void)
 {
 	struct in6_addr target = { .s6_addr = { 0x20, 1, 0x0d, 0xb8 } };
@@ -17,6 +16,6 @@ int main(void)
 		assert(!ndp_flight_join(&f, index, 5, &target, 1800, netlink_incomplete));
 		assert(!ndp_flight_active(&f, 1800));
 	}
-	assert(!f.merged && f.uncertain == 2);
+	assert(!f.merged && !f.uncertain);
 	return 0;
 }

@@ -62,6 +62,7 @@ int main(void)
 		assert(!ndp_flight_end(&lan, a, 5801, true));
 	}
 	assert(lan.uncertain == 1);
+	answer = 1;
 	ndp_flight_start(&lan, 5, a, 6000);
 	assert(!ndp_flight_join(&lan, 2, 6, a, 6800, query));
 	ndp_flight_start(&lan, 5, a, 7000);

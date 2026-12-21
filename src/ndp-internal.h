@@ -76,6 +76,37 @@ static inline bool relay_tracked(const struct relay_audit *a, const struct prime
 	return a->wan && prime_client_on_path(e, &a->gateway, now);
 }
 
+/* A gap describes evidence. Permission to write is separate: an audit may
+ * report a real gap while writes are paused or configured for preview. */
+static inline bool relay_fresh(const struct relay_audit *a, const struct prime_entry *e, time_t now)
+{
+	return !a->failed && relay_tracked(a, e, now) && relay_current(&e->relay, now);
+}
+
+static inline const char *relay_mode_veto(const struct relay_audit *a)
+{
+	if (!a || !a->repair)
+		return "disabled";
+	if (!a->wan || a->hold)
+		return "path_on_hold";
+	if (a->failed)
+		return "snapshot_failed";
+	return NULL;
+}
+
+static inline const char *relay_write_veto(const struct relay_audit *a)
+{
+	const char *reason = relay_mode_veto(a);
+
+	if (reason)
+		return reason;
+	if (a->dirty)
+		return "snapshot_changed";
+	if (a->pending.id)
+		return "write_pending";
+	return NULL;
+}
+
 static inline const char *ndp_dump_step_name(enum dump_step step)
 {
 	switch (step) {

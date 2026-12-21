@@ -615,6 +615,7 @@ inline static bool ra_pio_stale(const struct ra_pio *pio)
 }
 
 // Exported main functions
+int odhcpd_init_io(void);
 int odhcpd_register(struct odhcpd_event *event);
 int odhcpd_deregister(struct odhcpd_event *event);
 void odhcpd_process(struct odhcpd_event *event);

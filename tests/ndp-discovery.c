@@ -71,6 +71,9 @@ int main(void)
 		       prime_policy(i) != prime_policy(PR_INVALID_SCAN_RESULT)));
 	assert(prime_policy(PR_SCAN_TIMEOUT) == prime_policy(PR_SCAN_INTERRUPTED));
 	assert(strcmp(prime_reason_name(PR_SCAN_TIMEOUT), prime_reason_name(PR_SCAN_INTERRUPTED)));
+	assert(!prime_policy(PR_CHECKING_GATEWAY)->fault);
+	assert(prime_policy(PR_ECHO_TIMEOUT)->fault);
+	assert(!strcmp(prime_policy(PR_MULTIPATH)->action, "unavailable"));
 	assert(prime_policy(PR_COUNT) == prime_policy(PR_INVALID_SCAN_RESULT));
 	unsigned streak = 0;
 	assert(prime_scan_retry_ms(PR_SCAN_TIMEOUT, &streak) == 2000);
