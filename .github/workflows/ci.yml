@@ -144,6 +144,20 @@ jobs:
             echo "| ${{ matrix.variant }} | $( stat -c %s $BUILD_DIR/odhcpd ) |"
           } >> $GITHUB_STEP_SUMMARY
 
+      - name: Test NDP policy and Linux integration
+        if: matrix.variant == 'full'
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/build/lib
+        run: |
+          cmake -S . -B build/policy -DNDP_TESTS_ONLY=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          cmake --build build/policy
+          ctest --test-dir build/policy --output-on-failure
+          cmake -S . -B build/integration -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/build" \
+            -DNDP_INTEGRATION_TESTS=ON
+          cmake --build build/integration
+          ctest --test-dir build/integration --output-on-failure
+
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
