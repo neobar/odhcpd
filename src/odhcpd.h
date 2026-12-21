@@ -16,6 +16,7 @@
 #define _ODHCPD_H_
 
 #include <netinet/in.h>
+#include "ndp-flight.h"
 #include <netinet/icmp6.h>
 #include <netinet/ether.h>
 #include <stdbool.h>
@@ -107,6 +108,7 @@ void __iflog(int lvl, const char *fmt, ...);
 
 struct odhcpd_event {
 	struct uloop_fd uloop;
+	struct interface *owner; /* Optional for sockets bound to one logical interface. */
 	void (*handle_dgram)(void *addr, void *data, size_t len,
 			struct interface *iface, void *dest_addr);
 	void (*handle_error)(struct odhcpd_event *e, int error);
@@ -133,7 +135,9 @@ struct netevent_handler_info {
 		struct {
 			union in46_addr dst;
 			uint16_t state;
+			bool notification;
 			uint8_t flags;
+			uint8_t mac[6];
 		} neigh;
 		struct {
 			struct odhcpd_ipaddr *addrs;
@@ -399,6 +403,8 @@ struct addr6_rec {
 	time_t valid_until;		// CLOCK_MONOTONIC
 };
 
+void ndp_dump_budget(struct blob_buf *buf, const char *name, const struct wan_budget *budget);
+
 struct interface {
 	struct avl_node avl;
 
@@ -428,10 +434,17 @@ struct interface {
 	bool addr6_db_check;			// prefixes/IA_PDs changed, recheck addr6_db
 
 	// NDP runtime data
+	struct prime_observer *prime;
+	struct ndp_reset_stats flight_resets;
+	struct wan_ns *wan_ns;
+	struct lan_limit *lan_ns;
+	struct dad_limit dad_limit;
 	struct odhcpd_event ndp_event;
 	int ndp_ping_fd;
+	int ndp_sock_sndbuf;			// requested bytes for the live socket
 	int ndp_sock_ifindex;			// ifindex and master role the NDP sockets were set up for
 	bool ndp_sock_master;
+	bool ndp_packet_filter;
 
 	// IPv4 runtime data
 	struct odhcpd_ipaddr *oaddrs4;		// IPv4 addresses assigned to this interface
@@ -472,6 +485,11 @@ struct interface {
 	// NDP
 	int learn_routes;
 	bool ndp_from_link_local;
+	unsigned int ndp_sndbuf_kib;
+	bool ndp_prime;
+	bool ndp_prime_repair;
+	bool prime_auto, prime_bootstrap;
+	struct in6_addr prime_gateway, prime_nexthop;
 	struct in6_addr cached_linklocal_addr;
 	bool cached_linklocal_valid;
 
@@ -738,6 +756,7 @@ ssize_t netlink_get_interface_addrs(const int ifindex, bool v6,
 				    struct odhcpd_ipaddr **oaddrs);
 ssize_t netlink_get_interface_linklocal(int ifindex, struct odhcpd_ipaddr **oaddrs);
 bool netlink_has_linklocal(int ifindex);
+int netlink_incomplete(int index, const struct in6_addr *target);
 int netlink_get_interface_proxy_neigh(int ifindex, const struct in6_addr *addr);
 int netlink_setup_route(const struct in6_addr *addr, const int prefixlen,
 			const int ifindex, const struct in6_addr *gw,
@@ -746,6 +765,7 @@ int netlink_setup_proxy_neigh(const struct in6_addr *addr,
 			      const int ifindex, const bool add);
 int netlink_setup_addr(struct odhcpd_ipaddr *oaddr,
 		       const int ifindex, const bool v6, const bool add);
+void netlink_query_router(int ifindex, const struct in6_addr *hop);
 void netlink_dump_neigh_table(const bool proxy);
 void netlink_dump_addr_table(const bool v6);
 

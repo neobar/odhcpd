@@ -513,7 +513,7 @@ static void odhcpd_receive_packets(struct uloop_fd *u, _o_unused unsigned int ev
 			struct interface *iface;
 
 			avl_for_each_element(&interfaces, iface, avl) {
-				if (iface->ifindex != destiface)
+				if (iface->ifindex != destiface || (e->owner && e->owner != iface))
 					continue;
 
 				debug("Received %zd Bytes from %s%%%s@%s", len,
