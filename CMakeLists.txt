@@ -92,8 +92,9 @@ target_include_directories(${PROJECT_NAME} PRIVATE ${uci_include_dir})
 find_library(libuci uci)
 target_link_libraries(${PROJECT_NAME} PRIVATE ${libuci})
 
-find_path(ubox_include_dir uloop.h PATH_SUFFIXES libubox)
-target_include_directories(${PROJECT_NAME} PRIVATE ${ubox_include_dir})
+# Search from the include root so libubox/assert.h cannot shadow <assert.h>.
+find_path(libubox_include_root libubox/uloop.h)
+target_include_directories(${PROJECT_NAME} PRIVATE ${libubox_include_root})
 find_library(libubox ubox)
 target_link_libraries(${PROJECT_NAME} PRIVATE ${libubox})
 
@@ -123,6 +124,25 @@ if(${DHCPV4_SUPPORT})
 	target_sources(${PROJECT_NAME} PRIVATE src/dhcpv4.c)
 endif(${DHCPV4_SUPPORT})
 
+
+# Native Linux tests for daemon boundaries. No live network writes.
+option(NDP_INTEGRATION_TESTS "Build NDP integration tests with daemon headers" OFF)
+if(NDP_INTEGRATION_TESTS)
+	enable_testing()
+	function(ndp_integration name)
+		add_executable(${name} tests/integration/${name}.c ${ARGN})
+		target_include_directories(${name} PRIVATE $<TARGET_PROPERTY:odhcpd,INCLUDE_DIRECTORIES>)
+		target_compile_definitions(${name} PRIVATE _GNU_SOURCE)
+		target_compile_options(${name} PRIVATE -Os -UNDEBUG -ffunction-sections -fdata-sections)
+		target_link_options(${name} PRIVATE -Wl,--gc-sections)
+		target_link_libraries(${name} PRIVATE ndp-core ${libubox} ${libnl})
+		add_test(NAME ${name} COMMAND ${name})
+	endfunction()
+	ndp_integration(ndp-guard src/ndp-write.c)
+	ndp_integration(ndp-lifecycle src/ndp-interface.c src/ndp-prime.c)
+	ndp_integration(ndp-neighbor-query src/netlink.c)
+	ndp_integration(dhcpv6-handover src/dhcpv6-ia.c)
+endif()
 
 # Installation
 install(TARGETS ${PROJECT_NAME} DESTINATION sbin/)

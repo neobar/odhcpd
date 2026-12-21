@@ -652,6 +652,28 @@ not the number of lost messages. After receive loss the daemon requests
 an IPv6 address refresh and a delayed neighbor refresh. This is a
 best-effort replay of existing entries, not validation of silent hosts.
 
+### Relay maintenance and failure handling
+
+The timing and capacity defaults are grouped in `src/ndp-limits.h`.
+WAN admission and pending lookups use milliseconds. Client activity,
+neighbor retention and repair evidence use monotonic seconds. The kernel
+neighbor GC settings are independent of these daemon limits.
+
+* Packet validation rejects malformed input before admission. An uncertain
+  neighbor query increments `flight_uncertain` and sends an ordinary probe.
+  It never proves that a target is absent.
+* Path diagnostics retain their individual ubus names. Seven policies in
+  `ndp-path.c` control state, log severity and retries. An unknown automatic
+  path suspends writes. Two fast retries are available for transient scan
+  errors, followed by periodic maintenance. A confirmed contradiction
+  invalidates the path. A cached or guessed gateway still requires validation.
+* Client verification and audit share the same active-client and gateway
+  prefix checks. Echo requires LAN evidence less than 15 seconds old.
+  A missing component needs a fresh LAN reply and a second snapshot before
+  repair. The final write guard checks the current context again, creates
+  exclusively and records the pending write independently of event history.
+  A subsequent complete dump determines the result.
+
 ## NDP tests
 
 The daemon and host tests link the same `ndp-core` library. Run the
@@ -663,6 +685,16 @@ rtnetlink messages, without modifying the host routing table.
 cmake -S . -B build-ndp -DNDP_TESTS_ONLY=ON
 cmake --build build-ndp
 (cd build-ndp && ctest --output-on-failure)
+```
+
+On Linux with daemon build dependencies installed, run the integration
+tests separately. They exercise write guards, link changes, a read-only
+loopback neighbor query and DHCPv6 lease handover across DUIDs.
+
+```sh
+cmake -S . -B build-integration -DNDP_INTEGRATION_TESTS=ON
+cmake --build build-integration
+(cd build-integration && ctest --output-on-failure)
 ```
 
 To run the socket option smoke test without root privileges:
