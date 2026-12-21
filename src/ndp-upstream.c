@@ -48,7 +48,7 @@ static void prime_set_state(struct prime_observer *obs, enum prime_reason reason
 		return;
 	if (policy->level <= LOG_WARNING)
 		__iflog(policy->level, "NDP gateway on %s (%s, %s)", obs->iface->name,
-			prime_state_name(policy->state), policy->name);
+			prime_state_name(policy->state), prime_reason_name(reason));
 	else if (reason == PR_VERIFIED && prime_policy(previous)->level <= LOG_WARNING)
 		notice("NDP gateway verification restored on %s", obs->iface->name);
 }
@@ -58,7 +58,7 @@ static void challenge_failed(struct prime_observer *obs, enum prime_reason reaso
 	obs->challenge_until = 0;
 	if (obs->candidate.origin == PATH_PROBE)
 		obs->bootstrap_failures++;
-	if (obs->wan && ++obs->failures >= 3)
+	if (obs->wan && ++obs->failures >= PRIME_CHALLENGE_LIMIT)
 		reason = PR_GATEWAY_UNREACHABLE;
 	prime_set_state(obs, reason);
 }
@@ -70,7 +70,7 @@ static void invalidate_path(struct prime_observer *obs, enum prime_reason reason
 	obs->challenge_until = 0;
 	prime_set_state(obs, reason);
 	unsigned retry = prime_policy(reason)->retry_ms;
-	uloop_timeout_set(&obs->refresh, retry ? retry : 350);
+	uloop_timeout_set(&obs->refresh, retry ? retry : NDP_SETTLE_MS);
 }
 
 void prime_default_changed(const struct nlmsghdr *h)
@@ -132,7 +132,7 @@ bool prime_repair_context(int lan, int wan, const struct in6_addr *gateway,
 		return false;
 	avl_for_each_element(&interfaces, iface, avl) {
 		if (iface->ifindex == lan && iface->prime && iface->prime->wan == wan &&
-		    (!iface->prime->automatic || prime_policy(iface->prime->reason)->state == PRIME_OK) &&
+		    prime_path_allows_repair(iface->prime) &&
 		    iface->ndp == MODE_RELAY && !iface->master && iface->learn_routes &&
 		    iface->ndp_prime && iface->ndp_prime_repair &&
 		    IN6_ARE_ADDR_EQUAL(&iface->prime->gateway, gateway))
@@ -175,7 +175,7 @@ static void challenge(struct prime_observer *obs, bool ns)
 		challenge_failed(obs, ns ? PR_ROUTER_NS_FAILED : PR_ECHO_SEND_FAILED);
 		return;
 	}
-	obs->challenge_until = odhcpd_time() + 5;
+	obs->challenge_until = odhcpd_time() + PRIME_CHALLENGE_S;
 	/* Keep the outage reason visible across retries, until the result changes. */
 	if (obs->reason == PR_NONE || obs->reason == PR_DISCOVERING ||
 	    obs->reason == PR_VERIFIED || obs->reason == PR_ROUTE_UPDATE ||
@@ -360,7 +360,7 @@ void prime_upstream_start(struct prime_observer *obs)
 		prime_set_state(obs, PR_DISCOVERING);
 		obs->refresh.cb = refresh_path;
 	}
-	uloop_timeout_set(&obs->refresh, 350);
+	uloop_timeout_set(&obs->refresh, NDP_SETTLE_MS);
 }
 
 void prime_upstream_refresh(struct prime_observer *obs)

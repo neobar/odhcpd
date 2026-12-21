@@ -1,16 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 
 #include <string.h>
 #include "ndp-verify.h"
 #include "ndp-integrity.h"
-
-/* A bounded cache per downstream interface. No entry authorizes a proxy. */
-#define PRIME_CAPACITY 128
-#define PRIME_CACHE_IDLE 480
-#define PRIME_CONFLICT_QUIET 30
-#define PRIME_CLIENT_IDLE 180
-#define PRIME_PREFIX_GRACE 30
 
 struct prime_entry {
 	struct verification check;
@@ -23,6 +17,7 @@ struct prime_entry {
 	bool neighbor, conflict;
 };
 
+/* A bounded cache per downstream interface. No entry authorizes a proxy. */
 struct prime_cache {
 	struct prime_entry entries[PRIME_CAPACITY];
 	unsigned int count;
@@ -33,6 +28,8 @@ struct prime_cache {
 bool prime_has_client(const struct prime_entry *entry);
 
 bool prime_active(const struct prime_entry *entry, time_t now);
+
+bool prime_client_on_path(const struct prime_entry *entry, const struct in6_addr *gateway, time_t now);
 
 /* Keep discovery evidence through a short prefix withdrawal, never the
  * authority to send or repair. Repeated misses must not extend the grace. */
@@ -47,3 +44,7 @@ unsigned prime_expired_wait(const struct prime_entry *e, time_t now);
 /* Return the missing parts of a wait ended by reactivation, if any. */
 unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 				const uint8_t *mac, enum prime_event event, time_t now);
+
+/* A validated solicited LAN NA renews both retention and client activity.
+ * The address has been confirmed on link even if it originated no packet. */
+void prime_renew(struct prime_entry *entry, time_t now);

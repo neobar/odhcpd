@@ -2,50 +2,78 @@
 #include <syslog.h>
 #include "ndp-path.h"
 
-static const struct prime_policy policies[] = {
-	[PR_NONE] = { "none", PRIME_UNKNOWN, 0, LOG_DEBUG },
-	[PR_VERIFIED] = { "verified", PRIME_OK, 0, LOG_DEBUG },
-	[PR_DISCOVERING] = { "discovering", PRIME_UNKNOWN, 0, LOG_DEBUG },
-	[PR_CHECKING_ROUTER] = { "checking_router", PRIME_UNKNOWN, 0, LOG_DEBUG },
-	[PR_CHECKING_GATEWAY] = { "checking_gateway", PRIME_UNKNOWN, 0, LOG_DEBUG },
-	[PR_ROUTE_UPDATE] = { "route_update", PRIME_UNKNOWN, 350, LOG_DEBUG },
-	[PR_SCAN_TIMEOUT] = { "scan_timeout", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_SCAN_RECEIVE_FAILED] = { "scan_receive_failed", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_SCAN_INTERRUPTED] = { "scan_interrupted", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_SCAN_ERROR] = { "scan_error", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_SCAN_UNAVAILABLE] = { "scan_unavailable", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_NEIGHBOR_REQUEST_FAILED] = { "neighbor_request_failed", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_INVALID_SNAPSHOT] = { "invalid_snapshot", PRIME_UNKNOWN, 2000, LOG_WARNING },
-	[PR_MULTIPATH] = { "multipath", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_SOURCE_SPECIFIC_ROUTE] = { "source_specific_route", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_ROUTER_CAPACITY] = { "router_capacity", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_NO_GLOBAL_ROUTER_NEIGHBOR] = { "no_global_router_neighbor", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_BOOTSTRAP_DISABLED] = { "bootstrap_disabled", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_PROBE_UNAVAILABLE] = { "probe_unavailable", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_AMBIGUOUS_DEFAULT] = { "ambiguous_default", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_NO_MATCHING_DEFAULT] = { "no_matching_default", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_NO_ROUTER_NEIGHBOR] = { "no_router_neighbor", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_AMBIGUOUS_GATEWAY] = { "ambiguous_gateway", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_AMBIGUOUS_PREFIX] = { "ambiguous_prefix", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_NO_MASTER_PREFIX] = { "no_master_prefix", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_PATH_CHANGED] = { "path_changed", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_PREFIX_CHANGED] = { "prefix_changed", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_ROUTE_CHANGED] = { "route_changed", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_NEXT_HOP_CHANGED] = { "next_hop_changed", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_ROUTER_NS_FAILED] = { "router_ns_failed", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_ECHO_SEND_FAILED] = { "echo_send_failed", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_ROUTER_NA_TIMEOUT] = { "router_na_timeout", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_ECHO_TIMEOUT] = { "echo_timeout", PRIME_UNKNOWN, 0, LOG_WARNING },
-	[PR_GATEWAY_UNREACHABLE] = { "gateway_unreachable", PRIME_INVALID, 0, LOG_WARNING },
-	[PR_INVALID_SCAN_RESULT] = { "invalid_scan_result", PRIME_INVALID, 0, LOG_ERR },
+/* Reasons identify a diagnostic. Only these policies control transitions,
+ * retry scheduling and log severity. */
+enum path_action {
+	PATH_PENDING, PATH_VERIFIED, PATH_SETTLING, PATH_RETRY,
+	PATH_UNAVAILABLE, PATH_INVALID, PATH_BUG
 };
-_Static_assert(sizeof(policies) / sizeof(*policies) == PR_COUNT, "path policy");
+
+static const struct prime_policy policies[] = {
+	[PATH_PENDING] = { PRIME_UNKNOWN, 0, LOG_DEBUG },
+	[PATH_VERIFIED] = { PRIME_OK, 0, LOG_DEBUG },
+	[PATH_SETTLING] = { PRIME_UNKNOWN, NDP_SETTLE_MS, LOG_DEBUG },
+	[PATH_RETRY] = { PRIME_UNKNOWN, NDP_RETRY_MS, LOG_WARNING },
+	[PATH_UNAVAILABLE] = { PRIME_UNKNOWN, 0, LOG_WARNING },
+	[PATH_INVALID] = { PRIME_INVALID, 0, LOG_WARNING },
+	[PATH_BUG] = { PRIME_INVALID, 0, LOG_ERR },
+};
+
+static const struct {
+	const char *name;
+	enum path_action action;
+} diagnostics[] = {
+	[PR_NONE] = { "none", PATH_PENDING },
+	[PR_VERIFIED] = { "verified", PATH_VERIFIED },
+	[PR_DISCOVERING] = { "discovering", PATH_PENDING },
+	[PR_CHECKING_ROUTER] = { "checking_router", PATH_PENDING },
+	[PR_CHECKING_GATEWAY] = { "checking_gateway", PATH_PENDING },
+	[PR_ROUTE_UPDATE] = { "route_update", PATH_SETTLING },
+	[PR_SCAN_TIMEOUT] = { "scan_timeout", PATH_RETRY },
+	[PR_SCAN_RECEIVE_FAILED] = { "scan_receive_failed", PATH_RETRY },
+	[PR_SCAN_INTERRUPTED] = { "scan_interrupted", PATH_RETRY },
+	[PR_SCAN_ERROR] = { "scan_error", PATH_RETRY },
+	[PR_SCAN_UNAVAILABLE] = { "scan_unavailable", PATH_RETRY },
+	[PR_NEIGHBOR_REQUEST_FAILED] = { "neighbor_request_failed", PATH_RETRY },
+	[PR_INVALID_SNAPSHOT] = { "invalid_snapshot", PATH_RETRY },
+	[PR_MULTIPATH] = { "multipath", PATH_UNAVAILABLE },
+	[PR_SOURCE_SPECIFIC_ROUTE] = { "source_specific_route", PATH_UNAVAILABLE },
+	[PR_ROUTER_CAPACITY] = { "router_capacity", PATH_UNAVAILABLE },
+	[PR_NO_GLOBAL_ROUTER_NEIGHBOR] = { "no_global_router_neighbor", PATH_UNAVAILABLE },
+	[PR_BOOTSTRAP_DISABLED] = { "bootstrap_disabled", PATH_UNAVAILABLE },
+	[PR_PROBE_UNAVAILABLE] = { "probe_unavailable", PATH_UNAVAILABLE },
+	[PR_AMBIGUOUS_DEFAULT] = { "ambiguous_default", PATH_INVALID },
+	[PR_NO_MATCHING_DEFAULT] = { "no_matching_default", PATH_INVALID },
+	[PR_NO_ROUTER_NEIGHBOR] = { "no_router_neighbor", PATH_INVALID },
+	[PR_AMBIGUOUS_GATEWAY] = { "ambiguous_gateway", PATH_INVALID },
+	[PR_AMBIGUOUS_PREFIX] = { "ambiguous_prefix", PATH_INVALID },
+	[PR_NO_MASTER_PREFIX] = { "no_master_prefix", PATH_INVALID },
+	[PR_PATH_CHANGED] = { "path_changed", PATH_INVALID },
+	[PR_PREFIX_CHANGED] = { "prefix_changed", PATH_INVALID },
+	[PR_ROUTE_CHANGED] = { "route_changed", PATH_INVALID },
+	[PR_NEXT_HOP_CHANGED] = { "next_hop_changed", PATH_INVALID },
+	[PR_ROUTER_NS_FAILED] = { "router_ns_failed", PATH_UNAVAILABLE },
+	[PR_ECHO_SEND_FAILED] = { "echo_send_failed", PATH_UNAVAILABLE },
+	[PR_ROUTER_NA_TIMEOUT] = { "router_na_timeout", PATH_UNAVAILABLE },
+	[PR_ECHO_TIMEOUT] = { "echo_timeout", PATH_UNAVAILABLE },
+	[PR_GATEWAY_UNREACHABLE] = { "gateway_unreachable", PATH_INVALID },
+	[PR_INVALID_SCAN_RESULT] = { "invalid_scan_result", PATH_BUG },
+};
+_Static_assert(sizeof(diagnostics) / sizeof(*diagnostics) == PR_COUNT, "path diagnostics");
+
+static enum prime_reason checked_reason(enum prime_reason reason)
+{
+	return (unsigned)reason < PR_COUNT && diagnostics[reason].name ? reason : PR_INVALID_SCAN_RESULT;
+}
+
+const char *prime_reason_name(enum prime_reason reason)
+{
+	return diagnostics[checked_reason(reason)].name;
+}
 
 const struct prime_policy *prime_policy(enum prime_reason reason)
 {
-	if ((unsigned)reason >= PR_COUNT || !policies[reason].name)
-		return &policies[PR_INVALID_SCAN_RESULT];
-	return &policies[reason];
+	return &policies[diagnostics[checked_reason(reason)].action];
 }
 
 /* Bound fast retries without converting repeated unknowns into evidence
@@ -58,7 +86,7 @@ unsigned prime_scan_retry_ms(enum prime_reason reason, unsigned *streak)
 		*streak = 0;
 		return 0;
 	}
-	return ++*streak <= 2 ? policy->retry_ms : 0;
+	return ++*streak <= NDP_FAST_RETRIES ? policy->retry_ms : 0;
 }
 
 const char *prime_state_name(enum prime_state state)

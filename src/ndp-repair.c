@@ -6,6 +6,11 @@ void relay_reset(struct relay_state *s)
 	*s = (struct relay_state){};
 }
 
+static bool recent_reply(const struct relay_state *s, time_t now)
+{
+	return s->reply && now - s->reply < RELAY_REPLY_S;
+}
+
 /* A single missing snapshot never authorizes a repair. Require a new solicited
  * LAN NA after the gap opened, and a second complete snapshot. */
 enum relay_transition relay_sample(struct relay_state *s, unsigned present, time_t now)
@@ -25,7 +30,7 @@ enum relay_transition relay_sample(struct relay_state *s, unsigned present, time
 		s->reply = 0;
 		return RELAY_GAP;
 	}
-	if (!s->requested && now > s->since && s->reply && now - s->reply < 30) {
+	if (!s->requested && now > s->since && recent_reply(s, now)) {
 		s->requested = true;
 		return RELAY_NEEDED;
 	}
@@ -34,12 +39,12 @@ enum relay_transition relay_sample(struct relay_state *s, unsigned present, time
 
 bool relay_current(const struct relay_state *s, time_t now)
 {
-	return s->known && now - s->sampled < 20;
+	return s->known && now - s->sampled < RELAY_SNAPSHOT_S;
 }
 
 bool relay_needed(const struct relay_state *s, time_t now)
 {
-	return relay_current(s, now) && s->requested && s->reply && now - s->reply < 30;
+	return relay_current(s, now) && s->requested && recent_reply(s, now);
 }
 
 enum repair_decision repair_plan(struct relay_state *s, time_t now, bool enabled,

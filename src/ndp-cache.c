@@ -12,6 +12,12 @@ bool prime_active(const struct prime_entry *entry, time_t now)
 	       now - entry->last_client_activity < PRIME_CLIENT_IDLE;
 }
 
+bool prime_client_on_path(const struct prime_entry *entry, const struct in6_addr *gateway, time_t now)
+{
+	return prime_active(entry, now) && !memcmp(&entry->addr, gateway, 8) &&
+	       !IN6_ARE_ADDR_EQUAL(&entry->addr, gateway);
+}
+
 bool prime_prefix_update(struct prime_entry *e, bool present, time_t now)
 {
 	if (e->prefix_deadline && now >= e->prefix_deadline)
@@ -31,9 +37,15 @@ void prime_expire(struct prime_cache *cache, time_t now)
 	for (unsigned int i = 0; i < cache->count;) {
 		const struct prime_entry *e = &cache->entries[i];
 
-		/* Neighbor-only evidence must not keep a settled dispute forever. */
+		/* Neighbor-only evidence must not keep a settled dispute forever.
+		 * An otherwise stale entry still covers the conflict quiet period:
+		 * cache expiry must not let a new MAC claim the address before it. */
 		if (now - e->last_observation < PRIME_CACHE_IDLE &&
 		    (!e->conflict || now - e->last_conflict < PRIME_CACHE_IDLE)) {
+			i++;
+			continue;
+		}
+		if (e->conflict && now - e->last_conflict < PRIME_CONFLICT_QUIET) {
 			i++;
 			continue;
 		}
@@ -127,7 +139,7 @@ unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 	else {
 		if (!prime_active(entry, now)) {
 			expired = prime_expired_wait(entry, now);
-			verification_reset(&entry->check, now + 2);
+			verification_reset(&entry->check, now + PRIME_LEARN_DELAY_S);
 			relay_reset(&entry->relay);
 		}
 		entry->last_client_activity = now;
@@ -143,4 +155,10 @@ unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 		cache->learned++;
 	}
 	return expired;
+}
+
+void prime_renew(struct prime_entry *entry, time_t now)
+{
+	entry->last_observation = now;
+	entry->last_client_activity = now;
 }

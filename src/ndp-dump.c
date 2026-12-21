@@ -222,7 +222,7 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 	blobmsg_add_u8(buf, "gateway_auto", obs->automatic);
 	if (obs->automatic) {
 		const struct prime_policy *policy = prime_policy(obs->reason);
-		blobmsg_add_string(buf, "discovery", policy->name);
+		blobmsg_add_string(buf, "discovery", prime_reason_name(obs->reason));
 		blobmsg_add_string(buf, "discovery_state", prime_state_name(policy->state));
 		blobmsg_add_u8(buf, "bootstrap_enabled", obs->bootstrap);
 		blobmsg_add_u64(buf, "bootstrap_probes", obs->bootstrap_probes);
@@ -237,7 +237,7 @@ void prime_dump(struct interface *iface, struct blob_buf *buf, enum ndp_view vie
 		blobmsg_add_u32(buf, "gateway_check_age_s", now - obs->checked_at);
 	}
 	blobmsg_add_u8(buf, "repair_enabled", verify && obs->audit && obs->repair &&
-		       (!obs->automatic || prime_policy(obs->reason)->state == PRIME_OK));
+		       prime_path_allows_repair(obs));
 	blobmsg_add_u32(buf, "entries", c->count);
 	if (obs->audit)
 		relay_dump(obs->audit, buf, view, now);

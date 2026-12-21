@@ -10,8 +10,6 @@
 #include "ndp-compat.h"
 #include "ndp-internal.h"
 
-#define RELAY_REFRESH_MS 10000
-
 static void stop_dump(struct relay_audit *a)
 {
 	if (a->fd.fd >= 0) {
@@ -28,46 +26,6 @@ static void account_write(struct relay_audit *a, bool ok)
 	a->verified += result == RESULT_VERIFIED;
 	a->missing += result == RESULT_MISSING;
 	a->unknown += result == RESULT_UNKNOWN;
-}
-
-static void apply_step(struct relay_audit *a, struct prime_entry *e, struct relay_event *ev,
-		       time_t now)
-{
-	unsigned part = ev->part;
-
-	/* Keep the plan for diagnostics. A veto is not a kernel attempt. */
-	if (!a->repair)
-		ev->reason = "disabled";
-	else if (a->dirty)
-		ev->reason = "snapshot_changed";
-	else if (a->pending.id)
-		ev->reason = "write_pending";
-	else if (!relay_tracked(a, e, now))
-		ev->reason = "untracked";
-	else if (!relay_needed(&e->relay, now))
-		ev->reason = "no_longer_needed";
-	else if (!prime_repair_context(a->lan, a->wan, &a->gateway, &e->addr))
-		ev->reason = "context_changed";
-	if (ev->reason) {
-		ev->result = RESULT_SKIPPED;
-		a->guard_blocked++;
-		return;
-	}
-	a->attempts++;
-	a->writes_lan += part == RELAY_LAN;
-	a->writes_route += part == RELAY_ROUTE;
-	a->writes_proxy += part == RELAY_PROXY;
-	a->last_write = now;
-	e->relay.attempted |= part;
-	ev->error = netlink_relay_create(&e->addr, e->mac, part == RELAY_PROXY ? a->wan : a->lan, part);
-	if (ev->error) {
-		ev->result = RESULT_ERROR;
-		a->errors++;
-	} else {
-		ev->result = RESULT_PENDING;
-		a->acks++;
-		e->relay.acknowledged |= part;
-	}
 }
 
 void relay_expired_waiting_lan(struct relay_audit *a, const struct in6_addr *addr,
@@ -93,7 +51,7 @@ static void finish(struct relay_audit *a, bool ok)
 	if (!ok) {
 		/* Never turn a partial dump into a missing-neighbor event. */
 		a->failures++;
-		uloop_timeout_set(&a->timer, 2000);
+		uloop_timeout_set(&a->timer, NDP_RETRY_MS);
 		return;
 	}
 	a->scans++;
@@ -115,7 +73,7 @@ static void finish(struct relay_audit *a, bool ok)
 
 			a->checks++;
 			if (s->missing && !s->requested) {
-				if (now - s->since < 4 || (s->reply && now - s->reply < 2))
+				if (now - s->since < RELAY_GAP_RECHECK_S || (s->reply && now - s->reply < RELAY_REPLY_RECHECK_S))
 					retry = true;
 				/* A gap may start while the previous Echo is in flight.
 				 * Request a fresh LAN check through the ordinary scheduler. */
@@ -135,7 +93,6 @@ static void finish(struct relay_audit *a, bool ok)
 				.decision = decision, .part = part,
 			};
 			if (decision == REPAIR_APPLY) {
-				apply_step(a, e, &ev, now);
 				retry = true;
 			} else if (decision == REPAIR_PREVIEW) {
 				s->previewed |= part;
@@ -144,11 +101,7 @@ static void finish(struct relay_audit *a, bool ok)
 				ev.reason = r->blocked ? "kernel_conflict" : "already_attempted";
 				a->blocked++;
 			}
-			uint64_t id = audit_event_emit(&a->log, ev);
-			if (ev.result == RESULT_PENDING) {
-				a->pending = (struct pending_write){ .id = id, .addr = e->addr, .part = part };
-				memcpy(a->pending.mac, e->mac, 6);
-			}
+			relay_record_step(a, e, &ev);
 			if (kind == RELAY_GAP) {
 				a->gaps++;
 				a->waits += decision == REPAIR_WAIT;
@@ -166,7 +119,7 @@ static void finish(struct relay_audit *a, bool ok)
 			break;
 		}
 	}
-	uloop_timeout_set(&a->timer, a->dirty ? 350 : retry ? 1000 : RELAY_REFRESH_MS);
+	uloop_timeout_set(&a->timer, a->dirty ? NDP_SETTLE_MS : retry ? NDP_TICK_MS : NDP_MAINTENANCE_MS);
 }
 
 /* A separate, unsubscribed socket prevents audit dumps reaching the normal
@@ -362,7 +315,7 @@ static void start_dump(struct uloop_timeout *timer)
 	}
 	if (!a->count) {
 		account_write(a, false);
-		uloop_timeout_set(timer, RELAY_REFRESH_MS);
+		uloop_timeout_set(timer, NDP_MAINTENANCE_MS);
 		return;
 	}
 	a->step = LAN_DUMP;
@@ -377,7 +330,7 @@ static void start_dump(struct uloop_timeout *timer)
 		return dump_failed(a, "register", errno);
 	if (!request_dump(a, LAN_DUMP))
 		return dump_failed(a, "send", errno);
-	uloop_timeout_set(timer, 2000);
+	uloop_timeout_set(timer, NDP_DUMP_TIMEOUT_MS);
 }
 
 struct relay_audit *relay_open(struct prime_cache *cache, int lan, const struct in6_addr *gateway, bool repair)
@@ -411,8 +364,8 @@ void relay_schedule(struct relay_audit *a)
 		return;
 	if (a->fd.fd >= 0)
 		a->dirty = true;
-	else if (!a->timer.pending || uloop_timeout_remaining64(&a->timer) > 350)
-		uloop_timeout_set(&a->timer, 350);
+	else if (!a->timer.pending || uloop_timeout_remaining64(&a->timer) > NDP_SETTLE_MS)
+		uloop_timeout_set(&a->timer, NDP_SETTLE_MS);
 }
 
 void relay_hold(struct relay_audit *a, bool hold)

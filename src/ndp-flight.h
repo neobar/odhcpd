@@ -1,13 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #pragma once
+#include "ndp-limits.h"
 #include "ndp-wan.h"
 #include "ndp-ns.h"
 
 /* One table per downstream observer. The full address includes the /64.
  * A slot records an attempt, never a negative result or proof of resolution. */
-#define NDP_FLIGHT_MS 3500U
-#define NDP_FLIGHT_MAX 512U
-
 struct ndp_flight {
 	struct in6_addr target;
 	int master;

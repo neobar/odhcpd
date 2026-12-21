@@ -192,7 +192,8 @@ static void probe_ready(struct uloop_fd *fd, _o_unused unsigned int events)
 			struct verification *v = &e->check;
 
 			if ((v->stage != WAIT_NA && v->stage != WAIT_ECHO) ||
-			    now >= v->due || !prime_active(e, now) || !prime_eligible(&e->addr))
+			    now >= v->due || !prime_client_on_path(e, &obs->gateway, now) ||
+			    !prime_eligible(&e->addr))
 				continue;
 			if (v->stage == WAIT_NA && from.sll_ifindex == obs->ifindex &&
 			    !memcmp(from.sll_addr, e->mac, 6) &&
@@ -201,6 +202,7 @@ static void probe_ready(struct uloop_fd *fd, _o_unused unsigned int events)
 				v->lan_at = now;
 				v->due = now;
 				obs->lan_replies++;
+				prime_renew(e, now);
 				if (e->relay.missing)
 					e->relay.reply = now;
 				relay_schedule(obs->audit);
@@ -230,7 +232,7 @@ static void verify_tick(struct uloop_timeout *timer)
 
 	prime_upstream_tick(obs, now);
 	if (obs->automatic && !obs->wan) {
-		uloop_timeout_set(timer, 1000);
+		uloop_timeout_set(timer, NDP_TICK_MS);
 		return;
 	}
 	/* Finish a successful LAN check before starting another pair. */
@@ -246,8 +248,7 @@ static void verify_tick(struct uloop_timeout *timer)
 		struct verification *v = &e->check;
 
 		bool in_scope = refresh_scope(e, now);
-		if (!in_scope || !prime_active(e, now) ||
-		    memcmp(&e->addr, &obs->gateway, 8) || IN6_ARE_ADDR_EQUAL(&e->addr, &obs->gateway)) {
+		if (!in_scope || !prime_client_on_path(e, &obs->gateway, now)) {
 			unsigned expired = in_scope ? prime_expired_wait(e, now) : 0;
 			if (expired)
 				relay_expired_waiting_lan(obs->audit, &e->addr, expired, now);
@@ -268,7 +269,7 @@ static void verify_tick(struct uloop_timeout *timer)
 		}
 		if (sent)
 			continue;
-		bool echo = v->stage == SEND_ECHO && now - v->lan_at < 15;
+		bool echo = v->stage == SEND_ECHO && now - v->lan_at < VERIFY_LAN_WINDOW_S;
 		if (echo && (!obs->wan || !e->neighbor || !prime_eligible(&obs->gateway))) {
 			obs->gateway_skipped++;
 			v->stage = VERIFY_IDLE;
@@ -286,14 +287,14 @@ static void verify_tick(struct uloop_timeout *timer)
 		} else if (echo) {
 			obs->gateway_probes++;
 			v->stage = WAIT_ECHO;
-			v->due = now + 5;
+			v->due = now + VERIFY_ECHO_S;
 		} else {
 			obs->lan_probes++;
 			v->stage = WAIT_NA;
-			v->due = now + 3;
+			v->due = now + VERIFY_NA_S;
 		}
 	}
-	uloop_timeout_set(timer, 1000);
+	uloop_timeout_set(timer, NDP_TICK_MS);
 }
 
 int prime_probe_open(struct prime_observer *obs)
@@ -323,7 +324,7 @@ int prime_probe_open(struct prime_observer *obs)
 		return -1;
 	}
 	obs->tick.cb = verify_tick;
-	uloop_timeout_set(&obs->tick, 1000);
+	uloop_timeout_set(&obs->tick, NDP_TICK_MS);
 	return 0;
 }
 
@@ -374,7 +375,7 @@ static void maintenance(struct uloop_timeout *timer)
 	}
 	if (lost)
 		prime_reset_lan(obs, NDP_RESET_SOCKET);
-	uloop_timeout_set(timer, 10000);
+	uloop_timeout_set(timer, NDP_MAINTENANCE_MS);
 }
 
 static void source_ready(struct uloop_fd *fd, _o_unused unsigned int events)
@@ -437,6 +438,26 @@ static int source_open(struct prime_observer *obs)
 	return 0;
 }
 
+static void observer_close(struct interface *iface, enum ndp_reset_reason reason)
+{
+	struct prime_observer *obs = iface->prime;
+
+	prime_reset_lan(obs, reason);
+	uloop_timeout_cancel(&obs->refresh);
+	prime_scan_cancel(obs->scan);
+	if (obs->probe.fd >= 0) {
+		uloop_timeout_cancel(&obs->tick);
+		uloop_fd_delete(&obs->probe);
+		close(obs->probe.fd);
+	}
+	relay_close(obs->audit);
+	uloop_timeout_cancel(&obs->gc);
+	uloop_fd_delete(&obs->listener);
+	close(obs->listener.fd);
+	free(obs);
+	iface->prime = NULL;
+}
+
 void prime_setup(struct interface *iface, bool enable)
 {
 	struct prime_observer *obs = iface->prime;
@@ -463,20 +484,7 @@ void prime_setup(struct interface *iface, bool enable)
 	}
 	if (obs) {
 		bool changed = !enable || obs->ifindex != iface->ifindex || memcmp(mac, obs->mac, 6);
-		prime_reset_lan(obs, changed ? NDP_RESET_INTERFACE : NDP_RESET_CONFIG);
-		uloop_timeout_cancel(&obs->refresh);
-		prime_scan_cancel(obs->scan);
-		if (obs->probe.fd >= 0) {
-			uloop_timeout_cancel(&obs->tick);
-			uloop_fd_delete(&obs->probe);
-			close(obs->probe.fd);
-		}
-		relay_close(obs->audit);
-		uloop_timeout_cancel(&obs->gc);
-		uloop_fd_delete(&obs->listener);
-		close(obs->listener.fd);
-		free(obs);
-		iface->prime = NULL;
+		observer_close(iface, changed ? NDP_RESET_INTERFACE : NDP_RESET_CONFIG);
 	}
 	if (!enable)
 		return;
@@ -507,5 +515,5 @@ void prime_setup(struct interface *iface, bool enable)
 	}
 	prime_upstream_start(obs);
 	obs->gc.cb = maintenance;
-	uloop_timeout_set(&obs->gc, 10000);
+	uloop_timeout_set(&obs->gc, NDP_MAINTENANCE_MS);
 }
