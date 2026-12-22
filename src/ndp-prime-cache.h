@@ -44,3 +44,7 @@ unsigned prime_expired_wait(const struct prime_entry *e, time_t now);
 /* Return the missing parts of a wait ended by reactivation, if any. */
 unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 				const uint8_t *mac, enum prime_event event, time_t now);
+
+/* A validated solicited LAN NA renews both retention and client activity.
+ * The address has been confirmed on link even if it originated no packet. */
+void prime_renew(struct prime_entry *entry, time_t now);

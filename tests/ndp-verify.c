@@ -69,14 +69,15 @@ int main(void)
 	e->check.stage = VERIFIED;
 	prime_record(&cache, &client, mac, PRIME_NEIGHBOR, 81);
 	assert(e->check.stage == VERIFIED);
-	prime_record(&cache, &client, mac, PRIME_SOURCE, 181);
+	const time_t idle = 1 + PRIME_CLIENT_IDLE;
+	prime_record(&cache, &client, mac, PRIME_SOURCE, idle);
 	assert(e->check.stage == VERIFY_IDLE);
 	e->check.stage = WAIT_ECHO;
-	prime_record(&cache, &client, NULL, PRIME_LOST, 182);
+	prime_record(&cache, &client, NULL, PRIME_LOST, idle + 1);
 	assert(e->check.stage == VERIFY_IDLE);
 	e->check.stage = VERIFIED;
 	mac[5]++;
-	prime_record(&cache, &client, mac, PRIME_SOURCE, 183);
+	prime_record(&cache, &client, mac, PRIME_SOURCE, idle + 2);
 	assert(e->conflict && e->check.stage == VERIFY_IDLE);
 	return 0;
 }

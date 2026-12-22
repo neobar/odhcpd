@@ -426,11 +426,14 @@ The source listener copies only the IPv6 header.
 The verification listener reads direct NAs and Echo Replies. No packet log is kept.
 Each interface holds up to 128 addresses. Distinct addresses may share a MAC.
 Cache retention and client activity have independent clocks. A positive
-observation (including a usable neighbor dump) refreshes the 480-second
-cache lifetime. Expiry and prefix pruning run every 10 seconds. Only a
-validated DAD or eligible source packet starts or renews the 180-second
-client window. At 180 seconds the address is inactive even if the kernel
-still knows it. The observer starts with no client activity on restart.
+observation (including a usable neighbor dump or a validated solicited LAN
+NA) refreshes the 480-second cache lifetime. Expiry and prefix pruning run
+every 10 seconds. A validated DAD or eligible source packet starts the
+600-second client window; a verified LAN NA renews it for an active client.
+This lets a reachable idle server remain active
+while it answers the periodic verification NS. At 600 seconds the address
+is inactive even if the kernel still knows it. The observer starts with no
+client activity on restart.
 
 * `ndp_status` reports current gauges. `client_active` excludes conflicts.
   `neighbor_only` counts usable mappings with no recent client activity.
@@ -601,7 +604,7 @@ while unresolved.
   in memory, oldest first. IDs and ages are relative to the observer
   lifetime. Restarting or recreating the observer clears this history.
   A changed event records a different set of missing components.
-* When the 180-second client activity window ends during a LAN wait,
+* When the 600-second client activity window ends during a LAN wait,
   `expired_waiting_lan` records the last observed missing components
   with reason `client_inactive`. The per-LAN counter of the same name in
   `ndp_stats` increments once per expired wait. This event issues no write

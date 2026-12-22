@@ -39,11 +39,12 @@ int main(void)
 	assert(relay_sample(s, RELAY_PROXY, 42) == RELAY_GAP);
 	s->reply = 43;
 	assert(relay_sample(s, RELAY_PROXY, 73) == RELAY_SAME);
-	prime_record(&c, &addr, mac, PRIME_SOURCE, 181);
+	const time_t idle = 1 + PRIME_CLIENT_IDLE;
+	prime_record(&c, &addr, mac, PRIME_SOURCE, idle);
 	assert(!s->known);
-	relay_sample(s, 0, 182);
+	relay_sample(s, 0, idle + 1);
 	mac[1]++;
-	prime_record(&c, &addr, mac, PRIME_SOURCE, 183);
+	prime_record(&c, &addr, mac, PRIME_SOURCE, idle + 2);
 	assert(c.entries[0].conflict && !s->known);
 	return 0;
 }

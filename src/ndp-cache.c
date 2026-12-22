@@ -150,3 +150,9 @@ unsigned prime_record(struct prime_cache *cache, const struct in6_addr *addr,
 	}
 	return expired;
 }
+
+void prime_renew(struct prime_entry *entry, time_t now)
+{
+	entry->last_observation = now;
+	entry->last_client_activity = now;
+}

@@ -70,15 +70,15 @@ int main(void)
 	for (int t = 15; t <= 600; t += 15) {
 		prime_record(&c, &a, mac, PRIME_NEIGHBOR, t);
 		assert(c.entries[0].last_client_activity == 0);
-		assert(prime_active(&c.entries[0], t) == (t < 180));
+		assert(prime_active(&c.entries[0], t) == (t < PRIME_CLIENT_IDLE));
 	}
 	prime_expire(&c, 601);
 	assert(c.count == 1 && c.entries[0].last_neighbor_update == 600);
 	prime_record(&c, &a, mac, PRIME_SOURCE, 602);
 	prime_record(&c, &a, NULL, PRIME_LOST, 615);
 	assert(c.entries[0].last_neighbor_update == 615 && !c.entries[0].neighbor);
-	assert(prime_active(&c.entries[0], 781));
-	assert(!prime_active(&c.entries[0], 782));
+	assert(prime_active(&c.entries[0], 602 + PRIME_CLIENT_IDLE - 1));
+	assert(!prime_active(&c.entries[0], 602 + PRIME_CLIENT_IDLE));
 	prime_expire(&c, 1081);
 	assert(c.count == 1);
 	prime_expire(&c, 1082);

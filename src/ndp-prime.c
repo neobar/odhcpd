@@ -202,6 +202,7 @@ static void probe_ready(struct uloop_fd *fd, _o_unused unsigned int events)
 				v->lan_at = now;
 				v->due = now;
 				obs->lan_replies++;
+				prime_renew(e, now);
 				if (e->relay.missing)
 					e->relay.reply = now;
 				relay_schedule(obs->audit);

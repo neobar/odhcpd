@@ -23,7 +23,9 @@
 #define PRIME_CAPACITY 128
 #define PRIME_CACHE_IDLE 480
 #define PRIME_CONFLICT_QUIET 30
-#define PRIME_CLIENT_IDLE 180
+/* Keep this longer than VERIFY_INTERVAL so a reachable client can renew
+ * its activity through the periodic LAN check before it expires. */
+#define PRIME_CLIENT_IDLE (2 * VERIFY_INTERVAL)
 #define PRIME_PREFIX_GRACE 30
 #define PRIME_LEARN_DELAY_S 2
 
