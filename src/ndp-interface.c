@@ -277,7 +277,11 @@ int ndp_setup_interface(struct interface *iface, bool enable)
 		iface->dad_limit = (struct dad_limit){};
 		iface->ndp_event.owner = iface;
 		iface->ndp_event.handle_dgram = ndp_handle_solicit;
-		odhcpd_register(&iface->ndp_event);
+		if (odhcpd_register(&iface->ndp_event)) {
+			error("Cannot register NDP listener on %s: %m", iface->name);
+			ret = -1;
+			goto out;
+		}
 		iface->ndp_sock_ifindex = iface->ifindex;
 		iface->ndp_sock_sndbuf = sndbuf;
 		iface->ndp_sock_master = iface->master;

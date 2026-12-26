@@ -37,9 +37,15 @@ void prime_expire(struct prime_cache *cache, time_t now)
 	for (unsigned int i = 0; i < cache->count;) {
 		const struct prime_entry *e = &cache->entries[i];
 
-		/* Neighbor-only evidence must not keep a settled dispute forever. */
+		/* Neighbor-only evidence must not keep a settled dispute forever.
+		 * An otherwise stale entry still covers the conflict quiet period:
+		 * cache expiry must not let a new MAC claim the address before it. */
 		if (now - e->last_observation < PRIME_CACHE_IDLE &&
 		    (!e->conflict || now - e->last_conflict < PRIME_CACHE_IDLE)) {
+			i++;
+			continue;
+		}
+		if (e->conflict && now - e->last_conflict < PRIME_CONFLICT_QUIET) {
 			i++;
 			continue;
 		}
